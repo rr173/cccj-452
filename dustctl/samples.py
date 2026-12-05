@@ -1,0 +1,61 @@
+# -*- coding: utf-8 -*-
+"""演示与测试共用的三套示例管网。"""
+
+
+def xor_network():
+    """两条串联支路：支路一要求 (D1=0 且 D2=0)，支路二要求 (D1=1 且 D2=1)。
+
+    因此只有 (0,0) 与 (1,1) 两种风门组合可供风；(1,0)、(0,1) 完全断流。
+    用于演示「两端都可供风，却无法逐步抵达」。
+    """
+    return {
+        "dampers": {"D1": {"position": 0}, "D2": {"position": 0}},
+        "workstations": {"WS": "W"},
+        "collectors": {"VAC": {"node": "C", "capacity": 10}},
+        "segments": [
+            {"id": "s1", "from": "W", "to": "A", "capacity": 10,
+             "gate": {"damper": "D1", "position": 0}},
+            {"id": "s2", "from": "A", "to": "C", "capacity": 10,
+             "gate": {"damper": "D2", "position": 0}},
+            {"id": "s3", "from": "W", "to": "B", "capacity": 10,
+             "gate": {"damper": "D1", "position": 1}},
+            {"id": "s4", "from": "B", "to": "C", "capacity": 10,
+             "gate": {"damper": "D2", "position": 1}},
+        ],
+    }
+
+
+def flip_network():
+    """单风门双通路：D1=0 走 s1，D1=1 走 s2，各 10 风量；任何位置都可供风。"""
+    return {
+        "dampers": {"D1": {"position": 0}},
+        "workstations": {"WS": "W"},
+        "collectors": {"VAC": {"node": "C", "capacity": 10}},
+        "segments": [
+            {"id": "s1", "from": "W", "to": "C", "capacity": 10,
+             "gate": {"damper": "D1", "position": 0}},
+            {"id": "s2", "from": "W", "to": "C", "capacity": 10,
+             "gate": {"damper": "D1", "position": 1}},
+        ],
+    }
+
+
+def chain_network():
+    """可行状态为 (0,0)、(1,0)、(1,1) 的链；(0,1) 断流。
+
+    s1+s2 串联要求 (D1=0 且 D2=0)；s3 要求 D1=1（与 D2 无关）。
+    从 (0,0) 到 (1,1) 的步序必为：先拨 D1→1，再拨 D2→1。
+    """
+    return {
+        "dampers": {"D1": {"position": 0}, "D2": {"position": 0}},
+        "workstations": {"WS": "W"},
+        "collectors": {"VAC": {"node": "C", "capacity": 10}},
+        "segments": [
+            {"id": "s1", "from": "W", "to": "A", "capacity": 10,
+             "gate": {"damper": "D1", "position": 0}},
+            {"id": "s2", "from": "A", "to": "C", "capacity": 10,
+             "gate": {"damper": "D2", "position": 0}},
+            {"id": "s3", "from": "W", "to": "C", "capacity": 10,
+             "gate": {"damper": "D1", "position": 1}},
+        ],
+    }

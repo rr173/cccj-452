@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""共享木工教室集尘管网调度 HTTP 服务（纯模拟，不接真实设备）。
+
+运行：
+    python3 server.py --host 127.0.0.1 --port 8080 --state-file dustctl-state.json
+
+所有接口均以 JSON 收发；全局一把锁把换位、回报与工单操作串行化，
+因此任何并发交错都对应一个完整的先后顺序；每次变更原子落盘，重启后续跑。
+"""
+
+import argparse
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote, urlparse
+
+from core import ApiError, Store
+
+API_DOC = {
+    "service": "共享木工教室集尘管网调度（模拟）",
+    "endpoints": [
+        "POST /network                        登记固定管网（风门/节点/有向管段/工位/集尘机）",
+        "GET  /network                        查看已登记管网",
+        "POST /reset                           清空全部状态",
+        "GET  /state                          总览：已确认位置/未决指令/开工工单/回执历史",
+        "POST /feasibility                    试算某组风门位置下当前工单是否可供风 {positions}",
+        "POST /orders                         开工申请 {order_id, workstation, demand}",
+        "POST /orders/{id}/close              关停工单并释放风量（或 DELETE /orders/{id}）",
+        "POST /sessions                       申请换位 {target: {风门: 0|1, ...}}（完整目标）",
+        "GET  /sessions/current               查询当前换位的步序与进度",
+        "POST /sessions/current/fetch         领取下一条风门指令（未决时重复领取返回同一条）",
+        "POST /sessions/current/reports       回报 {instruction_id, result: flipped|not_flipped}",
+        "POST /sessions/current/terminate     终止当前换位（须无未决指令）",
+    ],
+}
+
+
+def route(store, method, path, body):
+    parts = [unquote(p) for p in path.split("/") if p != ""]
+    body = body if isinstance(body, dict) else {}
+
+    if method == "GET" and not parts:
+        return 200, API_DOC
+    if method == "POST" and parts == ["reset"]:
+        store.reset()
+        return 200, {"ok": True}
+    if parts == ["network"]:
+        if method == "POST":
+            return 201, store.register_network(body)
+        if method == "GET":
+            return 200, store.network_view()
+    if method == "GET" and parts == ["state"]:
+        return 200, store.state_view()
+    if method == "POST" and parts == ["feasibility"]:
+        return 200, store.check_feasibility(body.get("positions"))
+    if method == "POST" and parts == ["orders"]:
+        return 201, store.add_order(body.get("order_id"),
+                                    body.get("workstation"),
+                                    body.get("demand"))
+    if len(parts) == 2 and parts[0] == "orders" and method == "DELETE":
+        return 200, store.close_order(parts[1])
+    if len(parts) == 3 and parts[0] == "orders" and parts[2] == "close" and method == "POST":
+        return 200, store.close_order(parts[1])
+    if method == "POST" and parts == ["sessions"]:
+        return 201, store.create_session(body.get("target"))
+    if method == "GET" and parts == ["sessions", "current"]:
+        return 200, store.current_session_view()
+    if method == "POST" and parts == ["sessions", "current", "fetch"]:
+        return 200, store.fetch_instruction()
+    if method == "POST" and parts == ["sessions", "current", "reports"]:
+        return 200, store.report_instruction(body.get("instruction_id"),
+                                             body.get("result"))
+    if method == "POST" and parts == ["sessions", "current", "terminate"]:
+        return 200, store.terminate_session()
+    raise ApiError(404, "未知接口: %s %s" % (method, path))
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "DustCtl/1.0"
+
+    def log_message(self, *args):  # 静默访问日志
+        pass
+
+    def _send_json(self, code, obj):
+        raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_body(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        if n == 0:
+            return {}
+        raw = self.rfile.read(n)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            raise ApiError(400, "请求体不是合法 JSON")
+
+    def _dispatch(self, method):
+        try:
+            body = self._read_body() if method in ("POST", "PUT", "PATCH") else None
+            with self.server.store.lock:  # 串行化：任何并发都对应一个完整先后顺序
+                code, obj = route(self.server.store, method,
+                                  urlparse(self.path).path, body)
+            self._send_json(code, obj)
+        except ApiError as e:
+            payload = {"error": e.message}
+            payload.update(e.details)
+            self._send_json(e.status, payload)
+        except Exception as e:  # noqa: BLE001
+            self._send_json(500, {"error": "内部错误: %r" % (e,)})
+
+    def do_GET(self):
+        self._dispatch("GET")
+
+    def do_POST(self):
+        self._dispatch("POST")
+
+    def do_DELETE(self):
+        self._dispatch("DELETE")
+
+
+def make_httpd(host, port, state_file=None):
+    store = Store(state_file)
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.store = store
+    return httpd
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="共享木工教室集尘管网调度服务（模拟）")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--state-file", default="dustctl-state.json",
+                    help="状态持久化文件（重启后从该文件恢复原流程）")
+    args = ap.parse_args(argv)
+    httpd = make_httpd(args.host, args.port, args.state_file)
+    print("listening on http://%s:%d  state=%s"
+          % (args.host, httpd.server_address[1], args.state_file))
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()
