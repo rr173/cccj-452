@@ -6,9 +6,12 @@
 - 场景一：两端都可供风的换位仍遭拒（no_path）；
 - 场景二：回包延迟期间接纳一笔可保障的开工申请；
 - 指令领取/回报的幂等与冲突、未拨动中止、终止与重新申请；
-- 工单准入与释放、登记校验、并发串行化、重启续跑、临时拨动规划。
+- 工单准入与释放、登记校验、并发串行化、重启续跑、临时拨动规划；
+- 电费结算：开账/抄表校验、最大余数分摊、公用账户、历史读数补录后的
+  班组间费用转移、二次更正在下一期结清、关账幂等、重启续账、旧状态文件兼容。
 """
 
+import json
 import os
 import tempfile
 import threading
@@ -397,6 +400,393 @@ class PlannerTest(unittest.TestCase):
         sess = store.create_session({"D1": 1, "D2": 1, "D3": 0})
         self.assertEqual([i["damper"] for i in sess["instructions"]],
                          ["D3", "D2", "D1", "D3"])
+
+
+class BillingTest(unittest.TestCase):
+    """电费结算：每个用例一套独立服务 + 可推进的假时钟（整数秒）。"""
+
+    T0 = 1_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmp.name, "state.json")
+        self.now = [self.T0]
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+        code, _ = call(self.base, "POST", "/network", flip_network())
+        self.assertEqual(code, 201)
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    # ---------- 辅助 ----------
+
+    def tick(self, seconds):
+        self.now[0] += seconds
+        return self.now[0]
+
+    def open_billing(self, initial=0, price=10):
+        return call(self.base, "POST", "/billing/open",
+                    {"initial_reading": initial, "price": price})
+
+    def order(self, order_id, team, demand):
+        return call(self.base, "POST", "/orders",
+                    {"order_id": order_id, "workstation": "WS",
+                     "demand": demand, "team_id": team})
+
+    def close_order(self, order_id):
+        return call(self.base, "POST", "/orders/%s/close" % order_id)
+
+    def read(self, ts, value):
+        return call(self.base, "POST", "/billing/readings",
+                    {"time": ts, "value": value})
+
+    def close_period(self, end):
+        return call(self.base, "POST", "/billing/close", {"end": end})
+
+    def period(self, seq):
+        return call(self.base, "GET", "/billing/periods/%d" % seq)
+
+    def restart(self):
+        self.server.stop()
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+
+    # ---------- 开账规则 ----------
+
+    def test_open_rules_and_reset_rejected(self):
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "J1", "workstation": "WS", "demand": 5})
+        self.assertEqual(code, 201)
+        code, _ = self.open_billing()  # 仍有开工工单 → 不能开账
+        self.assertEqual(code, 409)
+        code, _ = self.close_order("J1")
+        self.assertEqual(code, 200)
+
+        code, r = self.open_billing(initial=100, price=10)
+        self.assertEqual(code, 201)
+        self.assertEqual(r["opened_at"], self.T0)
+        self.assertEqual(r["readings"], [[self.T0, 100]])
+        code, _ = self.open_billing()  # 重复开账
+        self.assertEqual(code, 409)
+
+        code, r = call(self.base, "POST", "/reset")  # 开账后拒绝重置
+        self.assertEqual(code, 409)
+        code, st = call(self.base, "GET", "/state")
+        self.assertTrue(st["billing"]["open"])
+
+        # 开账后开工申请须带班组编号
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "J2", "workstation": "WS", "demand": 2})
+        self.assertEqual(code, 400)
+        code, r = self.order("J2", "A", 2)
+        self.assertEqual(code, 201)
+        self.assertEqual(r["order"]["team_id"], "A")
+        self.assertEqual(r["order"]["opened_at"], self.T0)
+
+    # ---------- 抄表规则 ----------
+
+    def test_reading_rules(self):
+        self.open_billing(initial=100, price=10)
+        t0 = self.T0
+        code, _ = self.read(t0 - 1, 0)          # 早于开账时刻
+        self.assertEqual(code, 400)
+        code, _ = self.read(t0 + 5, 0)          # 晚于服务现在
+        self.assertEqual(code, 400)
+        code, _ = self.read(t0, -1)             # 负读数
+        self.assertEqual(code, 400)
+        code, _ = self.read(t0, "x")            # 非整数
+        self.assertEqual(code, 400)
+
+        t1 = self.tick(60)
+        code, r = self.read(t1, 110)
+        self.assertEqual(code, 201)
+        self.assertFalse(r["replaced"])
+        t2 = self.tick(60)
+        code, _ = self.read(t2, 105)            # 低于前一时刻 → 下降
+        self.assertEqual(code, 409)
+        code, r = self.read(t0, 101)            # 覆盖（改正）开账读数
+        self.assertEqual(code, 201)
+        self.assertTrue(r["replaced"])
+        code, _ = self.read(t0, 120)            # 高于后一时刻 110 → 仍属下降序列
+        self.assertEqual(code, 409)
+        code, r = call(self.base, "GET", "/billing/readings")
+        self.assertEqual(r["readings"], [[t0, 101], [t1, 110]])
+
+    # ---------- 基本分摊：最大余数法 + 公用账户 ----------
+
+    def test_allocation_largest_remainder_and_common_account(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.order("J1", "A", 1)
+        self.order("J2", "B", 2)
+        t1 = self.tick(60)
+        self.close_order("J1")
+        self.close_order("J2")
+        self.read(t1, 1)                        # 第 1 段用 1 格 = 10 分
+        t2 = self.tick(60)                      # 第 2 段没有任何作业
+        self.read(t2, 2)                        # 又用 1 格 = 10 分 → 公用账户
+
+        code, bill = self.close_period(t2)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill["seq"], 1)
+        self.assertEqual(bill["start"], t0)
+        self.assertEqual(bill["end"], t2)
+        # 10 分按 60:120 分：3.33/6.67 → 先取整 3/6，余 1 分给余数大的 B
+        self.assertEqual(bill["team_shares"], {"A": 3, "B": 7})
+        self.assertEqual(bill["common_share"], 10)   # 无作业段由教室公用账户承担
+        self.assertEqual(bill["total_amount"], 20)
+        self.assertEqual(bill["adjustments"], [])
+        seg0, seg1 = bill["segments"]
+        self.assertEqual(seg0["weights"], {"A": 60, "B": 120})
+        self.assertEqual(seg0["shares"], {"A": 3, "B": 7})
+        self.assertEqual(seg1["common_share"], 10)
+        self.assertEqual(bill["readings_used"], [[t0, 0], [t1, 1], [t2, 2]])
+
+    # ---------- 复用工单号 / 半开区间 / 在用工单计至期末 ----------
+
+    def test_order_reuse_half_open_and_running_order(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.order("J1", "A", 1)                # A 的第一次作业 [t0, t0+30)
+        self.tick(30)
+        self.close_order("J1")
+        self.order("J1", "B", 1)                # 复用工单号 = 另一次作业，一直开着
+        t1 = self.tick(30)
+        self.read(t1, 6)                        # 6 格 = 60 分
+        code, bill = self.close_period(t1)
+        self.assertEqual(code, 201)
+        # 半开区间：A 占 [t0,t0+30) 权重 30；B 在用工单计至期末，权重 30
+        self.assertEqual(bill["team_shares"], {"A": 30, "B": 30})
+        self.assertEqual(bill["segments"][0]["weights"], {"A": 30, "B": 30})
+
+    # ---------- 开账前的作业不参与分摊 ----------
+
+    def test_jobs_before_open_billing_are_excluded(self):
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "J0", "workstation": "WS", "demand": 5})
+        self.assertEqual(code, 201)             # 开账前的作业（无班组）
+        self.tick(60)
+        self.close_order("J0")
+        self.open_billing(initial=0, price=10)
+        t1 = self.tick(60)
+        self.read(t1, 6)                        # 期内 6 格 = 60 分，没有任何开账后作业
+        code, bill = self.close_period(t1)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill["team_shares"], {})
+        self.assertEqual(bill["common_share"], 60)
+
+    # ---------- 历史读数补录 → 两班组之间的费用转移 ----------
+
+    def test_fee_transfer_after_late_reading(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.order("J-A", "A", 2)               # A: 2 风量 × 30 秒
+        t_mid = self.tick(30)
+        self.close_order("J-A")
+        self.order("J-B", "B", 3)               # B: 3 风量 × 30 秒
+        t1 = self.tick(30)
+        self.close_order("J-B")
+        self.read(t1, 10)                       # 共 10 格 = 100 分
+
+        code, bill = self.close_period(t1)      # 第一期：一段权重 60:90
+        self.assertEqual(code, 201)
+        self.assertEqual(bill["team_shares"], {"A": 40, "B": 60})
+
+        # 抄表员补录期内的中间读数：t_mid 时刻其实已用 5 格
+        code, r = self.read(t_mid, 5)
+        self.assertEqual(code, 201)
+
+        # 查账：第一期最新应收变成 A50/B50（前半段 50 分全归 A，后半段全归 B），
+        # 已列账仍 A40/B60 → A 待补扣 10，B 待退回 10
+        code, view = self.period(1)
+        self.assertEqual(code, 200)
+        self.assertEqual(view["bill"]["team_shares"], {"A": 40, "B": 60})  # 原账单不变
+        self.assertEqual(view["latest_due"]["teams"], {"A": 50, "B": 50})
+        self.assertEqual(view["billed"]["teams"], {"A": 40, "B": 60})
+        self.assertEqual(view["outstanding"]["teams"], {"A": 10, "B": -10})
+
+        # 第二期：无作业，2 格 = 20 分由公用账户承担；同时结清第一期差额
+        t2 = self.tick(60)
+        self.read(t2, 12)
+        code, bill2 = self.close_period(t2)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill2["team_shares"], {})
+        self.assertEqual(bill2["common_share"], 20)
+        self.assertEqual(bill2["adjustments"], [
+            {"period_seq": 1, "team": "A", "delta": 10},   # A 补扣
+            {"period_seq": 1, "team": "B", "delta": -10},  # B 退回
+        ])
+
+        # 差额出账后：第一期累计已列账 = 最新应收，仍待补退归零
+        code, view = self.period(1)
+        self.assertEqual(view["billed"]["teams"], {"A": 50, "B": 50})
+        self.assertEqual(view["outstanding"]["teams"], {"A": 0, "B": 0})
+        self.assertEqual(view["outstanding"]["total"], 0)
+
+    # ---------- 出过一次差额后再更正：下一期结清；共享边界两侧各自重新核定 ----------
+
+    def test_second_correction_settles_in_next_period(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.order("J-A", "A", 2)
+        t_mid = self.tick(30)
+        self.close_order("J-A")
+        self.order("J-B", "B", 3)
+        t1 = self.tick(30)
+        self.close_order("J-B")
+        self.read(t1, 10)
+        self.close_period(t1)                   # 期 1：A40 / B60
+        self.read(t_mid, 5)                     # 补录中间读数
+        t2 = self.tick(60)
+        self.read(t2, 12)
+        code, bill2 = self.close_period(t2)     # 期 2：公用 20；差额 A+10 / B-10
+        self.assertEqual(bill2["common_share"], 20)
+        self.assertEqual(bill2["adjustments"], [
+            {"period_seq": 1, "team": "A", "delta": 10},
+            {"period_seq": 1, "team": "B", "delta": -10},
+        ])
+
+        # 抄表员再更正共享边界读数（期 1 期末 = 期 2 期初）：10 → 11
+        code, _ = self.read(t1, 11)
+        self.assertEqual(code, 201)
+
+        # 边界两侧各自重新核定：
+        # 期 1 后半段变成 6 格 = 60 分全归 B → B 还应再补 10（A 已结平）
+        code, v1 = self.period(1)
+        self.assertEqual(v1["latest_due"]["teams"], {"A": 50, "B": 60})
+        self.assertEqual(v1["billed"]["teams"], {"A": 50, "B": 50})
+        self.assertEqual(v1["outstanding"]["teams"], {"A": 0, "B": 10})
+        # 期 2 只剩 1 格 = 10 分 → 公用账户多列了 10，待退回
+        code, v2 = self.period(2)
+        self.assertEqual(v2["latest_due"]["common"], 10)
+        self.assertEqual(v2["billed"]["common"], 20)
+        self.assertEqual(v2["outstanding"]["common"], -10)
+
+        # 第三期：读数没动（0 格），账单只承担结清
+        t3 = self.tick(60)
+        self.read(t3, 12)
+        code, bill3 = self.close_period(t3)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill3["total_amount"], 0)
+        self.assertEqual(bill3["adjustments"], [
+            {"period_seq": 1, "team": "B", "delta": 10},          # 向 B 再补扣
+            {"period_seq": 2, "team": "SHARED", "delta": -10},    # 退回公用账户
+        ])
+        code, v1 = self.period(1)
+        self.assertEqual(v1["outstanding"]["teams"], {"A": 0, "B": 0})
+        code, v2 = self.period(2)
+        self.assertEqual(v2["outstanding"]["common"], 0)
+
+    # ---------- 关账幂等 + 重启续账 ----------
+
+    def test_close_idempotent_and_restart_keeps_books(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.order("J1", "A", 1)
+        t1 = self.tick(60)
+        self.close_order("J1")
+        self.read(t1, 6)
+        code, bill = self.close_period(t1)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill["team_shares"], {"A": 60})
+
+        # 同一期末重试：取回已出具的账单
+        code, again = self.close_period(t1)
+        self.assertEqual(code, 200)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual({k: v for k, v in again.items() if k != "duplicate"}, bill)
+
+        # 即使之后补录了读数，重试仍取回原账单（差额只在下一期结清）
+        self.read(t0 + 30, 3)
+        code, again = self.close_period(t1)
+        self.assertEqual(code, 200)
+        self.assertEqual(again["team_shares"], {"A": 60})
+        self.assertEqual(again["readings_used"], [[t0, 0], [t1, 6]])
+
+        # 期末不晚于期初 / 期末无读数
+        code, _ = self.close_period(t1 - 1)
+        self.assertEqual(code, 409)
+        t2 = self.tick(60)
+        code, _ = self.close_period(t2)         # 尚未抄 t2 的表
+        self.assertEqual(code, 409)
+
+        # 重启后延续同一套账
+        self.restart()
+        code, overview = call(self.base, "GET", "/billing")
+        self.assertEqual(code, 200)
+        self.assertEqual([p["seq"] for p in overview["periods"]], [1])
+        code, view = self.period(1)
+        self.assertEqual(view["bill"]["team_shares"], {"A": 60})
+        self.assertEqual(view["latest_due"]["teams"], {"A": 60})
+
+        # 重启后继续抄表、关第二期
+        self.read(t2, 8)
+        code, bill2 = self.close_period(t2)
+        self.assertEqual(code, 201)
+        self.assertEqual(bill2["seq"], 2)
+        self.assertEqual(bill2["start"], t1)
+        self.assertEqual(bill2["common_share"], 20)  # 期内无作业
+
+    # ---------- 并发：关账 / 抄表 / 开关工单交错，账单对应完整状态 ----------
+
+    def test_concurrent_close_and_readings_are_serialized(self):
+        self.open_billing(initial=0, price=10)
+        t0 = self.T0
+        self.tick(100)
+        self.read(t0 + 100, 5)                  # 期末读数先就位：5 格 = 50 分
+        barrier = threading.Barrier(7)
+        closes, results = [], []
+        lock = threading.Lock()
+
+        def do_close():
+            barrier.wait()
+            code, bill = self.close_period(t0 + 100)
+            with lock:
+                closes.append((code, bill))
+
+        def do_read(i):
+            barrier.wait()
+            code, r = self.read(t0 + 20 * i, i)  # 补录中间读数（1..4 格，单调）
+            with lock:
+                results.append(code)
+
+        threads = ([threading.Thread(target=do_close) for _ in range(3)] +
+                   [threading.Thread(target=do_read, args=(i,)) for i in range(1, 5)])
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(sorted(results), [201, 201, 201, 201])
+        # 三次关账只有第一次真正出账，其余取回同一份账单
+        self.assertEqual(sorted(c for c, _ in closes), [200, 200, 201])
+        for _, bill in closes:
+            self.assertEqual(bill["seq"], 1)
+            self.assertEqual(bill["total_amount"], 50)   # 无作业，全归公用账户
+            self.assertEqual(bill["common_share"], 50)
+        code, overview = call(self.base, "GET", "/billing")
+        self.assertEqual(len(overview["periods"]), 1)
+
+    # ---------- 旧状态文件（无结算字段）继续可用 ----------
+
+    def test_legacy_state_file_still_loads(self):
+        self.server.stop()
+        legacy = {"network": flip_network(), "positions": {"D1": 0},
+                  "orders": {}, "session": None, "archive": [], "session_seq": 0}
+        with open(self.state_file, "w", encoding="utf-8") as f:
+            json.dump(legacy, f)
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual(code, 200)
+        self.assertIsNone(st["billing"])
+        code, _ = self.open_billing(initial=0, price=10)
+        self.assertEqual(code, 201)
+        # 旧文件里的换位/工单功能照常
+        code, r = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
+        self.assertEqual(code, 201)
 
 
 if __name__ == "__main__":

@@ -21,16 +21,22 @@ API_DOC = {
     "endpoints": [
         "POST /network                        登记固定管网（风门/节点/有向管段/工位/集尘机）",
         "GET  /network                        查看已登记管网",
-        "POST /reset                           清空全部状态",
+        "POST /reset                           清空全部状态（已开账时拒绝）",
         "GET  /state                          总览：已确认位置/未决指令/开工工单/回执历史",
         "POST /feasibility                    试算某组风门位置下当前工单是否可供风 {positions}",
-        "POST /orders                         开工申请 {order_id, workstation, demand}",
+        "POST /orders                         开工申请 {order_id, workstation, demand[, team_id]}（开账后须带班组编号）",
         "POST /orders/{id}/close              关停工单并释放风量（或 DELETE /orders/{id}）",
         "POST /sessions                       申请换位 {target: {风门: 0|1, ...}}（完整目标）",
         "GET  /sessions/current               查询当前换位的步序与进度",
         "POST /sessions/current/fetch         领取下一条风门指令（未决时重复领取返回同一条）",
         "POST /sessions/current/reports       回报 {instruction_id, result: flipped|not_flipped}",
         "POST /sessions/current/terminate     终止当前换位（须无未决指令）",
+        "POST /billing/open                   开账 {initial_reading, price}（须无开工工单）",
+        "GET  /billing                        结算概览：读数、已关账期、当前期起点",
+        "POST /billing/readings               抄表 {time, value}（同刻覆盖；累计值不许下降）",
+        "GET  /billing/readings               查看全部读数",
+        "POST /billing/close                  关账 {end}（同一期末重试取回原账单）",
+        "GET  /billing/periods/{seq}          查账：原账单/最新应收/累计已列账/仍待补退",
     ],
 }
 
@@ -56,7 +62,8 @@ def route(store, method, path, body):
     if method == "POST" and parts == ["orders"]:
         return 201, store.add_order(body.get("order_id"),
                                     body.get("workstation"),
-                                    body.get("demand"))
+                                    body.get("demand"),
+                                    body.get("team_id"))
     if len(parts) == 2 and parts[0] == "orders" and method == "DELETE":
         return 200, store.close_order(parts[1])
     if len(parts) == 3 and parts[0] == "orders" and parts[2] == "close" and method == "POST":
@@ -72,6 +79,25 @@ def route(store, method, path, body):
                                              body.get("result"))
     if method == "POST" and parts == ["sessions", "current", "terminate"]:
         return 200, store.terminate_session()
+    if method == "GET" and parts == ["billing"]:
+        return 200, store.billing_view()
+    if method == "POST" and parts == ["billing", "open"]:
+        return 201, store.open_billing(body.get("initial_reading"),
+                                       body.get("price"))
+    if parts == ["billing", "readings"]:
+        if method == "POST":
+            return 201, store.add_reading(body.get("time"), body.get("value"))
+        if method == "GET":
+            return 200, store.readings_view()
+    if method == "POST" and parts == ["billing", "close"]:
+        bill = store.close_period(body.get("end"))
+        return (200 if bill.get("duplicate") else 201), bill
+    if method == "GET" and len(parts) == 3 and parts[:2] == ["billing", "periods"]:
+        try:
+            seq = int(parts[2])
+        except ValueError:
+            raise ApiError(400, "账期号必须是整数: %r" % parts[2])
+        return 200, store.period_view(seq)
     raise ApiError(404, "未知接口: %s %s" % (method, path))
 
 
@@ -123,8 +149,8 @@ class Handler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
 
-def make_httpd(host, port, state_file=None):
-    store = Store(state_file)
+def make_httpd(host, port, state_file=None, now_fn=None):
+    store = Store(state_file, now_fn=now_fn)
     httpd = ThreadingHTTPServer((host, port), Handler)
     httpd.store = store
     return httpd

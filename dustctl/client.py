@@ -24,10 +24,13 @@ def call(base, method, path, body=None):
 
 
 class RunningServer:
-    """在后台线程里跑一个随机端口的服务实例。"""
+    """在后台线程里跑一个随机端口的服务实例。
 
-    def __init__(self, state_file=None):
-        self.httpd = srv.make_httpd("127.0.0.1", 0, state_file)
+    now_fn：可选的整数秒时钟（测试/演示用），缺省用真实时间。
+    """
+
+    def __init__(self, state_file=None, now_fn=None):
+        self.httpd = srv.make_httpd("127.0.0.1", 0, state_file, now_fn=now_fn)
         self.base = "http://127.0.0.1:%d" % self.httpd.server_address[1]
         self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
         self.thread.start()

@@ -17,15 +17,20 @@
 - 持久化：每次状态变更后把完整状态原子写入 JSON 文件，服务重启后原流程继续。
 """
 
+import bisect
 import json
 import os
 import tempfile
 import threading
+import time
 from collections import deque
 
 MAX_DAMPERS = 12
 MAX_NODES = 60
 MAX_SEGMENTS = 150
+
+# 教室公用账户：某读数段内没有任何作业时，该段电费由它承担
+COMMON_ACCOUNT = "SHARED"
 
 
 class ApiError(Exception):
@@ -99,16 +104,19 @@ class Dinic:
 class Store:
     """全部可变状态与状态机。所有公开方法须在 self.lock 下调用。"""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, now_fn=None):
         self.lock = threading.RLock()
         self.path = path
+        self._now = now_fn or (lambda: int(time.time()))  # 整数秒时钟（可注入，便于测试）
         self.network = None        # 已登记管网（不含派生索引）
         self._node_index = {}      # 节点名 -> 整数下标（派生，不落盘）
         self.positions = {}        # 现场确认的风门位置
-        self.orders = {}           # order_id -> {order_id, workstation, demand}
+        self.orders = {}           # order_id -> {order_id, workstation, demand, team_id, opened_at}
+        self.order_history = []    # 已关停工单（含 closed_at），关停后仍用于结算
         self.session = None        # 当前换位会话
         self.archive = []          # 已结束会话（供历史回执查询）
         self.session_seq = 0       # 会话编号自增
+        self.billing = None        # 电费结算：{opened_at, price, readings, periods}
         if path and os.path.exists(path):
             self._load()
 
@@ -119,9 +127,11 @@ class Store:
             "network": self.network,
             "positions": self.positions,
             "orders": self.orders,
+            "order_history": self.order_history,
             "session": self.session,
             "archive": self.archive,
             "session_seq": self.session_seq,
+            "billing": self.billing,
         }
 
     def _save(self):
@@ -146,18 +156,22 @@ class Store:
         self.network = data.get("network")
         self.positions = data.get("positions", {})
         self.orders = data.get("orders", {})
+        self.order_history = data.get("order_history", [])  # 旧状态文件没有这些键，照常使用
         self.session = data.get("session")
         self.archive = data.get("archive", [])
         self.session_seq = data.get("session_seq", 0)
+        self.billing = data.get("billing")
         if self.network:
             self._node_index = self._build_node_index(self.network)
 
     def reset(self):
-        """清空全部状态（管网、工单、换位、历史）。"""
+        """清空全部状态（管网、工单、换位、历史）。已开账时拒绝：重置会清除结算记录。"""
+        _require(self.billing is None, 409, "已开账：重置会清除结算记录，被拒绝")
         self.network = None
         self._node_index = {}
         self.positions = {}
         self.orders = {}
+        self.order_history = []
         self.session = None
         self.archive = []
         self.session_seq = 0
@@ -297,7 +311,7 @@ class Store:
 
     # ---------------- 工单 ----------------
 
-    def add_order(self, order_id, workstation, demand):
+    def add_order(self, order_id, workstation, demand, team_id=None):
         _require(self.network is not None, 409, "尚未登记管网")
         _require(isinstance(order_id, str) and order_id, 400,
                  "需要唯一工单号 order_id（非空字符串）")
@@ -306,6 +320,12 @@ class Store:
                  and workstation in self.network["workstations"], 400,
                  "未知工位: %r" % (workstation,))
         _require(_is_int(demand) and demand > 0, 400, "所需风量 demand 必须是正整数")
+        if self.billing is not None:
+            _require(isinstance(team_id, str) and team_id, 400,
+                     "已开账：开工申请必须带班组编号 team_id（非空字符串）")
+        elif team_id is not None:
+            _require(isinstance(team_id, str) and team_id, 400,
+                     "team_id 必须是非空字符串")
         candidate = list(self.orders.values()) + [
             {"workstation": workstation, "demand": demand}]
         states = self._remaining_states()
@@ -313,7 +333,8 @@ class Store:
         _require(not bad, 409,
                  "供风不可行：在某些仍可能经过的风门位置组合下无法同时保障新旧工单",
                  infeasible_states=bad, checked_states=states)
-        order = {"order_id": order_id, "workstation": workstation, "demand": demand}
+        order = {"order_id": order_id, "workstation": workstation, "demand": demand,
+                 "team_id": team_id, "opened_at": self._now()}
         self.orders[order_id] = order
         self._save()
         return {"order": order, "verified_states": states}
@@ -321,6 +342,9 @@ class Store:
     def close_order(self, order_id):
         order = self.orders.pop(order_id, None)
         _require(order is not None, 404, "工单不存在或已关停: %s" % (order_id,))
+        record = dict(order)
+        record["closed_at"] = self._now()
+        self.order_history.append(record)  # 关停后仍须可用于结算；复用工单号即另一次作业
         self._save()
         return {"closed": order_id, "released": order}
 
@@ -500,6 +524,257 @@ class Store:
         return {"terminated": True, "session_id": s["id"],
                 "confirmed_positions": dict(self.positions)}
 
+    # ---------------- 电费结算：开账 / 抄表 / 分摊 / 关账 ----------------
+
+    def _require_billing(self):
+        _require(self.billing is not None, 409, "尚未开账")
+        return self.billing
+
+    def open_billing(self, initial_reading, price):
+        """开账：无开工工单时进行；记下开账时刻、初始累计读数与每格单价（整数分）。"""
+        _require(self.billing is None, 409, "已开账，不能重复开账")
+        _require(not self.orders, 409, "仍有开工工单，不能开账（须先全部关停）")
+        _require(_is_int(initial_reading) and initial_reading >= 0, 400,
+                 "初始累计读数 initial_reading 必须是非负整数")
+        _require(_is_int(price) and price >= 1, 400,
+                 "单价 price 必须是正整数（分/格）")
+        now = self._now()
+        self.billing = {
+            "opened_at": now,
+            "price": price,
+            "readings": [[now, initial_reading]],  # [[时刻, 累计读数], ...] 按时刻升序
+            "periods": [],                          # 已关账期（账单及计费依据）
+        }
+        self._save()
+        return {"opened_at": now, "initial_reading": initial_reading, "price": price,
+                "readings": [list(r) for r in self.billing["readings"]]}
+
+    def add_reading(self, ts, value):
+        """抄表：按时间录入非负整数累计读数；同一时刻重复录入即覆盖（改正旧读数）。
+
+        时间不得早于开账时刻、不得晚于服务现在；按时间排列的累计值不能下降。
+        已关账期内的读数也可补录/改正，差额在下一期结清。
+        """
+        b = self._require_billing()
+        _require(_is_int(ts), 400, "读数时间 time 必须是整数秒")
+        _require(ts >= b["opened_at"], 400, "读数时间早于开账时刻",
+                 opened_at=b["opened_at"])
+        now = self._now()
+        _require(ts <= now, 400, "读数时间晚于服务当前时刻", now=now)
+        _require(_is_int(value) and value >= 0, 400, "累计读数 value 必须是非负整数")
+        readings = b["readings"]
+        times = [t for t, _ in readings]
+        i = bisect.bisect_left(times, ts)
+        replaced = i < len(readings) and readings[i][0] == ts
+        prev_v = readings[i - 1][1] if i > 0 else None
+        j = i + 1 if replaced else i
+        next_v = readings[j][1] if j < len(readings) else None
+        if prev_v is not None and prev_v > value:
+            raise ApiError(409, "累计读数不能低于前一时刻的读数（按时间排列不许下降）",
+                           previous={"time": readings[i - 1][0], "value": prev_v})
+        if next_v is not None and value > next_v:
+            raise ApiError(409, "累计读数不能高于后一时刻的读数（按时间排列不许下降）",
+                           following={"time": readings[j][0], "value": next_v})
+        if replaced:
+            readings[i][1] = value
+        else:
+            readings.insert(i, [ts, value])
+        self._save()
+        return {"recorded": {"time": ts, "value": value}, "replaced": replaced,
+                "readings": [list(r) for r in readings]}
+
+    def _jobs(self):
+        """全部可用于结算的作业：已关停工单 + 开工中工单。
+
+        每条作业为半开区间 [opened_at, closed_at)；仍在开工的工单没有 closed_at，
+        分摊时计至所算区间的末端。开账前的作业（无开工时间或无班组）不参与分摊，
+        且其区间本就不与任何账期重叠。
+        """
+        jobs = []
+        for o in self.order_history:
+            if o.get("opened_at") is not None and o.get("team_id"):
+                jobs.append(o)
+        for o in self.orders.values():
+            if o.get("opened_at") is not None and o.get("team_id"):
+                jobs.append(o)
+        return jobs
+
+    @staticmethod
+    def _split_amount(amount, weights):
+        """最大余数法把 amount（整数分）按权重摊给各班组。
+
+        先取整；剩余分按小数余数从大到小各补 1 分，余数相同按班组编号字典序。
+        全部用整数运算（余数比较同分母的分子），不受浮点误差影响。
+        """
+        total_w = sum(weights.values())
+        base, rem_num = {}, {}
+        for t, w in weights.items():
+            q = amount * w
+            base[t] = q // total_w
+            rem_num[t] = q - base[t] * total_w
+        leftover = amount - sum(base.values())
+        for t in sorted(weights, key=lambda x: (-rem_num[x], x))[:leftover]:
+            base[t] += 1
+        return base
+
+    def _allocate(self, start, end):
+        """按当前读数把半开区间 [start, end) 的电费摊到班组。
+
+        相邻两次读数之差乘单价即该段电费；每段按各班组的
+        「需求风量 × 与本段重叠的秒数」之和确定权重，再按比例分整数分；
+        本段没有作业时由教室公用账户承担。
+        返回 (分段明细, 班组费用, 公用账户费用)。
+        """
+        b = self.billing
+        price = b["price"]
+        readings = [[t, v] for t, v in b["readings"] if start <= t <= end]
+        jobs = self._jobs()
+        segments = []
+        team_totals, common_total = {}, 0
+        for (t0, v0), (t1, v1) in zip(readings, readings[1:]):
+            units = v1 - v0
+            amount = units * price
+            weights = {}
+            for o in jobs:
+                o_end = o.get("closed_at")
+                o_end = t1 if o_end is None else min(o_end, t1)  # 在用工单计至段末
+                overlap = o_end - max(o["opened_at"], t0)
+                if overlap > 0:
+                    weights[o["team_id"]] = \
+                        weights.get(o["team_id"], 0) + o["demand"] * overlap
+            if weights:
+                shares = self._split_amount(amount, weights)
+                common = 0
+            else:
+                shares, common = {}, amount
+            for t, a in shares.items():
+                team_totals[t] = team_totals.get(t, 0) + a
+            common_total += common
+            segments.append({
+                "start": t0, "end": t1,
+                "reading_start": v0, "reading_end": v1,
+                "units": units, "amount": amount,
+                "weights": weights, "shares": shares, "common_share": common,
+            })
+        return segments, team_totals, common_total
+
+    def _find_period(self, seq):
+        for p in self.billing["periods"]:
+            if p["seq"] == seq:
+                return p
+        raise ApiError(404, "账期不存在: %r" % (seq,))
+
+    def _billed_amounts(self, seq):
+        """某已关账期的累计已列账：原分摊额 + 历次账单中针对它的差额。"""
+        p = self._find_period(seq)
+        teams = dict(p["team_shares"])
+        common = p["common_share"]
+        for later in self.billing["periods"]:
+            for adj in later["adjustments"]:
+                if adj["period_seq"] != seq:
+                    continue
+                if adj["team"] == COMMON_ACCOUNT:
+                    common += adj["delta"]
+                else:
+                    teams[adj["team"]] = teams.get(adj["team"], 0) + adj["delta"]
+        return teams, common
+
+    def _period_adjustments(self):
+        """按最新读数重新核定每个已关账期，与累计已列账比较得出本次补扣/退回。
+
+        修改共享边界读数时，边界两侧各期在这里各自重新核定。
+        """
+        adjustments = []
+        for p in self.billing["periods"]:
+            _, latest_teams, latest_common = self._allocate(p["start"], p["end"])
+            billed_teams, billed_common = self._billed_amounts(p["seq"])
+            for t in sorted(set(latest_teams) | set(billed_teams)):
+                delta = latest_teams.get(t, 0) - billed_teams.get(t, 0)
+                if delta:
+                    adjustments.append(
+                        {"period_seq": p["seq"], "team": t, "delta": delta})
+            d = latest_common - billed_common
+            if d:
+                adjustments.append(
+                    {"period_seq": p["seq"], "team": COMMON_ACCOUNT, "delta": d})
+        return adjustments
+
+    def close_period(self, end):
+        """关账：账期从上次关账期末（第一期从开账时刻）到 end（半开区间）。
+
+        期末必须晚于期初且已有该时刻的读数；同一期末重试取回已出具的账单。
+        账单含本期分摊与全部往期补退差额，追加后一次落盘、一起生效。
+        """
+        b = self._require_billing()
+        _require(_is_int(end), 400, "期末时刻 end 必须是整数秒")
+        periods = b["periods"]
+        start = periods[-1]["end"] if periods else b["opened_at"]
+        if periods and periods[-1]["end"] == end:
+            bill = dict(periods[-1])  # 同一期末重试：取回已出具的账单，不重新核定
+            bill["duplicate"] = True
+            return bill
+        _require(end > start, 409, "期末必须晚于期初", start=start, end=end)
+        _require(any(t == end for t, _ in b["readings"]), 409,
+                 "期末时刻尚无读数，无法关账（请先抄表）", end=end)
+        segments, team_totals, common_total = self._allocate(start, end)
+        bill = {
+            "seq": (periods[-1]["seq"] + 1) if periods else 1,
+            "start": start, "end": end,
+            "price": b["price"],
+            "team_shares": team_totals,          # 本期按班组分摊
+            "common_share": common_total,        # 本期教室公用账户承担
+            "total_amount": sum(team_totals.values()) + common_total,
+            "segments": segments,                # 计费依据：各段读数、权重、金额
+            "readings_used": [[t, v] for t, v in b["readings"] if start <= t <= end],
+            "adjustments": self._period_adjustments(),  # 往期应补扣/退回的差额
+            "created_at": self._now(),
+        }
+        periods.append(bill)
+        self._save()  # 账单与已列账差额一次落盘，一起生效
+        return bill
+
+    def billing_view(self):
+        b = self._require_billing()
+        start = b["periods"][-1]["end"] if b["periods"] else b["opened_at"]
+        return {
+            "open": True,
+            "opened_at": b["opened_at"],
+            "price": b["price"],
+            "common_account": COMMON_ACCOUNT,
+            "readings": [list(r) for r in b["readings"]],
+            "current_period_start": start,
+            "periods": [{"seq": p["seq"], "start": p["start"], "end": p["end"],
+                         "total_amount": p["total_amount"]}
+                        for p in b["periods"]],
+        }
+
+    def readings_view(self):
+        b = self._require_billing()
+        return {"opened_at": b["opened_at"], "price": b["price"],
+                "readings": [list(r) for r in b["readings"]]}
+
+    def period_view(self, seq):
+        """查账：原账单（含计费依据）+ 最新应收 + 累计已列账 + 仍待补退。"""
+        b = self._require_billing()
+        _require(_is_int(seq), 400, "账期号必须是整数")
+        p = self._find_period(seq)
+        _, latest_teams, latest_common = self._allocate(p["start"], p["end"])
+        billed_teams, billed_common = self._billed_amounts(seq)
+        teams = sorted(set(latest_teams) | set(billed_teams))
+        outstanding = {t: latest_teams.get(t, 0) - billed_teams.get(t, 0)
+                       for t in teams}
+        return {
+            "bill": p,
+            "latest_due": {"teams": latest_teams, "common": latest_common,
+                           "total": sum(latest_teams.values()) + latest_common},
+            "billed": {"teams": billed_teams, "common": billed_common,
+                       "total": sum(billed_teams.values()) + billed_common},
+            "outstanding": {"teams": outstanding,
+                            "common": latest_common - billed_common,
+                            "total": (sum(latest_teams.values()) + latest_common)
+                                     - (sum(billed_teams.values()) + billed_common)},
+        }
+
     # ---------------- 查询 ----------------
 
     def _session_view(self, s):
@@ -540,6 +815,11 @@ class Store:
                  "target": s["target"], "history": s["history"]}
                 for s in self.archive
             ],
+            "billing": (
+                {"open": True, "opened_at": self.billing["opened_at"],
+                 "price": self.billing["price"],
+                 "periods": len(self.billing["periods"])}
+                if self.billing else None),
         }
 
     def network_view(self):
