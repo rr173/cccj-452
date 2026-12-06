@@ -18,6 +18,8 @@
 """
 
 import bisect
+import copy
+import itertools
 import json
 import os
 import tempfile
@@ -28,6 +30,7 @@ from collections import deque
 MAX_DAMPERS = 12
 MAX_NODES = 60
 MAX_SEGMENTS = 150
+MAX_RESERVATIONS = 10   # 同时保留的未结束且未取消的预约上限
 
 # 教室公用账户：某读数段内没有任何作业时，该段电费由它承担
 COMMON_ACCOUNT = "SHARED"
@@ -117,6 +120,10 @@ class Store:
         self.archive = []          # 已结束会话（供历史回执查询）
         self.session_seq = 0       # 会话编号自增
         self.billing = None        # 电费结算：{opened_at, price, readings, periods}
+        self.reservations = {}     # 预约号 -> 预约（见 create_reservation）
+        self.res_responses = {}    # 预约号 -> 首次受理应答（幂等重放）
+        self.checkins = {}         # 到场请求号 -> {fingerprint, response}
+        self._feas_cache = {}      # (位置, 负载) -> 可行性（派生，不落盘）
         if path and os.path.exists(path):
             self._load()
 
@@ -132,6 +139,9 @@ class Store:
             "archive": self.archive,
             "session_seq": self.session_seq,
             "billing": self.billing,
+            "reservations": self.reservations,
+            "res_responses": self.res_responses,
+            "checkins": self.checkins,
         }
 
     def _save(self):
@@ -161,12 +171,20 @@ class Store:
         self.archive = data.get("archive", [])
         self.session_seq = data.get("session_seq", 0)
         self.billing = data.get("billing")
+        self.reservations = data.get("reservations", {})
+        self.res_responses = data.get("res_responses", {})
+        self.checkins = data.get("checkins", {})
         if self.network:
             self._node_index = self._build_node_index(self.network)
 
     def reset(self):
-        """清空全部状态（管网、工单、换位、历史）。已开账时拒绝：重置会清除结算记录。"""
+        """清空全部状态（管网、工单、换位、历史）。已开账时拒绝：重置会清除结算记录。
+
+        有有效预约时同样拒绝：重置不能抹掉预约或到场回执。
+        """
         _require(self.billing is None, 409, "已开账：重置会清除结算记录，被拒绝")
+        _require(not self._reservations_active(self._now()), 409,
+                 "仍有有效预约：重置不能抹掉预约或到场回执，被拒绝")
         self.network = None
         self._node_index = {}
         self.positions = {}
@@ -175,6 +193,9 @@ class Store:
         self.session = None
         self.archive = []
         self.session_seq = 0
+        self.reservations = {}
+        self.res_responses = {}
+        self.checkins = {}
         self._save()
 
     # ---------------- 管网登记 ----------------
@@ -192,10 +213,13 @@ class Store:
         return {name: i for i, name in enumerate(sorted(names))}
 
     def register_network(self, spec):
+        self.sweep()
         _require(isinstance(spec, dict), 400, "管网登记内容必须是 JSON 对象")
         _require(not self.orders, 409, "仍有开工工单，不能重新登记管网（可先 /reset）")
         if self.session and self.session["status"] == "active":
             raise ApiError(409, "换位进行中，不能重新登记管网（可先终止或 /reset）")
+        _require(not self._reservations_active(self._now()), 409,
+                 "仍有有效预约，不能重新登记管网（可先取消预约）")
 
         dampers = spec.get("dampers")
         _require(isinstance(dampers, dict) and dampers, 400,
@@ -259,6 +283,7 @@ class Store:
         self.positions = positions
         self.session = None
         self.archive = []
+        self._feas_cache = {}
         self._save()
         return {
             "registered": True,
@@ -309,9 +334,347 @@ class Store:
             return [dict(st) for st in s["states"][s["cursor"]:]]
         return [dict(self.positions)]
 
+    # ---------------- 预约：共同保障与预约工单 ----------------
+
+    def _reservations_active(self, now=None):
+        """尚未结束且未取消的预约（含未来时段与进行中时段）。"""
+        now = self._now() if now is None else now
+        return [r for r in self.reservations.values()
+                if r["status"] in ("reserved", "checked_in") and r["end"] > now]
+
+    def _temp_orders(self):
+        """临时工单（不属于任何预约）；预约工单的需求由预约本身代表。"""
+        return [o for o in self.orders.values() if not o.get("reservation_id")]
+
+    def sweep(self):
+        """把已到期末的预约自动结束；预约工单按预约期末作为实际关停时刻。
+
+        有延迟或重启时也一样：迟到的请求先触发这一步。
+        """
+        now = self._now()
+        changed = False
+        for r in self.reservations.values():
+            if r["status"] in ("reserved", "checked_in") and now >= r["end"]:
+                oid = r.get("active_order")
+                order = self.orders.get(oid) if oid is not None else None
+                if order is not None and order.get("reservation_id") == r["id"]:
+                    record = dict(order)
+                    record["closed_at"] = r["end"]   # 不以迟到请求的时刻计费
+                    record["auto_closed"] = True
+                    self.order_history.append(record)
+                    del self.orders[oid]
+                r["active_order"] = None
+                r["status"] = "completed"
+                r["ended_at"] = r["end"]
+                changed = True
+        if changed:
+            self._save()
+
+    @staticmethod
+    def _assignments(reservations):
+        """枚举工位分配：已到场者锁定实际工位，未到场者可用其允许的任一工位。"""
+        options = []
+        for r in reservations:
+            if r["status"] == "checked_in":
+                options.append([r["actual"]])
+            else:
+                options.append(sorted(set(r["workstations"])))
+        for combo in itertools.product(*options):
+            yield {r["id"]: combo[i] for i, r in enumerate(reservations)}
+
+    def _segment_commitments(self, reservations, orders, assignment, now):
+        """把全部剩余承诺切成时段，返回每个时段内各工位的需求（以工位归并）。
+
+        预约的剩余窗口为 [max(now, start), end)；临时工单从 now 起，有预定结束
+        时间的到该时刻为止，没有的覆盖全部未来（关停前一直算）。
+        """
+        windows = []
+        for r in reservations:
+            lo = max(now, r["start"])
+            if r["end"] > lo:
+                windows.append((lo, r["end"], assignment[r["id"]], r["demand"]))
+        for o in orders:
+            planned_end = o.get("planned_end")
+            hi = planned_end if (planned_end is not None and planned_end > now) else None
+            windows.append((now, hi, o["workstation"], o["demand"]))
+        if not windows:
+            return []
+
+        points = {now}
+        for lo, hi, _station, _demand in windows:
+            points.add(lo)
+            if hi is not None:
+                points.add(hi)
+        ordered = sorted(points)
+        loads_seen, segments = set(), []
+        for i, lo in enumerate(ordered):
+            hi = ordered[i + 1] if i + 1 < len(ordered) else None
+            if hi is None and not any(w[1] is None for w in windows):
+                continue
+            loads = {}
+            for wlo, whi, station, demand in windows:
+                if wlo > lo:
+                    continue
+                if hi is None:
+                    if whi is not None:
+                        continue
+                elif whi is not None and whi < hi:
+                    continue
+                loads[station] = loads.get(station, 0) + demand
+            key = tuple(sorted(loads.items()))
+            if key not in loads_seen:
+                loads_seen.add(key)
+                segments.append(dict(loads))
+        return segments
+
+    def _loads_feasible(self, positions, loads):
+        """某组风门位置下，按工位归并的需求是否都能取得风量（带缓存）。"""
+        orders = [{"workstation": w, "demand": d}
+                  for w, d in sorted(loads.items()) if d > 0]
+        if not orders:
+            return True
+        key = (tuple(sorted(positions.items())), tuple(sorted(loads.items())))
+        cache = self._feas_cache
+        if key not in cache:
+            if len(cache) > 50000:
+                cache.clear()
+            cache[key] = self._feasible(positions, orders)
+        return cache[key]
+
+    def _assignment_ok(self, states, reservations, orders, assignment, now):
+        segments = self._segment_commitments(reservations, orders, assignment, now)
+        for state in states:
+            for loads in segments:
+                if not self._loads_feasible(state, loads):
+                    return False
+        return True
+
+    def _commitments_ok(self, states, reservations=None, orders=None, now=None,
+                        force=None):
+        """同一条保障：存在一份工位分配，使每个剩余时段、每个可能位置上，
+        全部预约风量与临时工单同时得到供应。
+
+        force: {预约号: 工位}，用于到场时把该预约锁定到指定工位。
+        返回 (是否可行, 采用的分配)。
+        """
+        now = self._now() if now is None else now
+        if reservations is None:
+            reservations = self._reservations_active(now)
+        if orders is None:
+            orders = self._temp_orders()
+        forced = []
+        for r in reservations:
+            if force and r["id"] in force:
+                r = dict(r)
+                r["status"] = "checked_in"
+                r["actual"] = force[r["id"]]
+            forced.append(r)
+        if not forced and not orders:
+            return True, {}
+        for assignment in self._assignments(forced):
+            if self._assignment_ok(states, forced, orders, assignment, now):
+                return True, assignment
+        return False, None
+
+    # ---------------- 预约受理 / 查询 / 取消 ----------------
+
+    @staticmethod
+    def _reservation_fingerprint(team_id, demand, workstations, start, end):
+        return {"team_id": team_id, "demand": demand,
+                "workstations": sorted(workstations), "start": start, "end": end}
+
+    def create_reservation(self, reservation_id, team_id, demand, workstations,
+                           start, end):
+        self.sweep()
+        _require(self.network is not None, 409, "尚未登记管网")
+        _require(isinstance(reservation_id, str) and reservation_id, 400,
+                 "需要预约号 reservation_id（非空字符串）")
+        fingerprint = self._reservation_fingerprint(
+            team_id, demand, workstations, start, end)
+        previous = self.res_responses.get(reservation_id)
+        if previous is not None:
+            _require(previous["fingerprint"] == fingerprint, 409,
+                     "预约号已有不同内容的受理记录",
+                     recorded=previous["fingerprint"])
+            out = copy.deepcopy(previous["response"])
+            out["duplicate"] = True
+            return out
+
+        _require(isinstance(team_id, str) and team_id, 400,
+                 "班组编号 team_id 必须是非空字符串")
+        _require(_is_int(demand) and demand > 0, 400, "所需风量 demand 必须是正整数")
+        _require(isinstance(workstations, list) and 1 <= len(workstations) <= 2,
+                 400, "workstations 必须是一个或两个已登记工位")
+        _require(all(isinstance(w, str) and w in self.network["workstations"]
+                     for w in workstations), 400, "未知工位",
+                 workstations=workstations)
+        _require(len(set(workstations)) == len(workstations), 400,
+                 "预约的两个工位必须不同")
+        _require(_is_int(start) and _is_int(end), 400, "开始与结束时间必须是整数秒")
+        now = self._now()
+        _require(start >= now, 400, "开始时间不得早于服务现在", now=now)
+        _require(end > start, 400, "结束时间必须晚于开始时间")
+
+        active = self._reservations_active(now)
+        _require(len(active) < MAX_RESERVATIONS, 409,
+                 "同时保留的未结束且未取消预约已达上限 %d 笔" % MAX_RESERVATIONS,
+                 limit=MAX_RESERVATIONS)
+
+        candidate = {
+            "id": reservation_id, "team_id": team_id, "demand": demand,
+            "workstations": sorted(set(workstations)), "start": start,
+            "end": end, "status": "reserved", "actual": None,
+            "active_order": None, "orders": [], "created_at": now,
+            "ended_at": None,
+        }
+        states = self._remaining_states()
+        ok, assignment = self._commitments_ok(
+            states, active + [candidate], self._temp_orders(), now)
+        _require(ok, 409,
+                 "所有有效预约无法同时兑现：不存在贯穿全部剩余时段的工位分配",
+                 checked_states=states)
+
+        self.reservations[reservation_id] = candidate
+        response = self._reservation_view(candidate, now)
+        response["accepted"] = True
+        response["chosen_assignment"] = dict(assignment)
+        response["checked_states"] = states
+        self.res_responses[reservation_id] = {
+            "fingerprint": fingerprint, "response": copy.deepcopy(response)}
+        self._save()
+        return response
+
+    def _reservation_view(self, r, now=None):
+        now = self._now() if now is None else now
+        order = self.orders.get(r.get("active_order")) \
+            if r.get("active_order") is not None else None
+        return {
+            "reservation_id": r["id"],
+            "team_id": r["team_id"],
+            "demand": r["demand"],
+            "workstations": list(r["workstations"]),
+            "start": r["start"],
+            "end": r["end"],
+            "status": r["status"],
+            "locked_workstation": r["actual"],
+            "active_order": dict(order) if order is not None else None,
+            "orders": list(r["orders"]),
+            "remaining": [max(now, r["start"]), r["end"]]
+            if r["status"] in ("reserved", "checked_in") and r["end"] > now else [],
+        }
+
+    def reservations_view(self):
+        self.sweep()
+        now = self._now()
+        return {"reservations": [self._reservation_view(r, now)
+                                 for r in sorted(self.reservations.values(),
+                                                 key=lambda x: x["id"])],
+                "limit": MAX_RESERVATIONS}
+
+    def reservation_view(self, reservation_id):
+        self.sweep()
+        r = self.reservations.get(reservation_id)
+        _require(r is not None, 404, "预约不存在: %s" % reservation_id)
+        return self._reservation_view(r)
+
+    def check_in_reservation(self, reservation_id, request_id, workstation,
+                             order_id):
+        """到场开工：在预约区间内指定允许的工位与工单号，开出一笔预约工单。"""
+        self.sweep()
+        _require(isinstance(request_id, str) and request_id, 400,
+                 "到场请求需要 request_id（非空字符串）")
+        _require(isinstance(workstation, str) and workstation, 400,
+                 "需要 workstation")
+        _require(isinstance(order_id, str) and order_id, 400,
+                 "需要 order_id（工单号，非空字符串）")
+        r = self.reservations.get(reservation_id)
+        _require(r is not None, 404, "预约不存在: %s" % reservation_id)
+
+        fingerprint = {"reservation_id": reservation_id,
+                       "workstation": workstation, "order_id": order_id}
+        previous = self.checkins.get(request_id)
+        if previous is not None:
+            _require(previous["fingerprint"] == fingerprint, 409,
+                     "到场请求号已有不同内容的受理记录",
+                     recorded=previous["fingerprint"])
+            out = copy.deepcopy(previous["response"])
+            out["duplicate"] = True
+            return out
+
+        now = self._now()
+        _require(r["status"] in ("reserved", "checked_in"), 409,
+                 "预约已结束或已取消，不能到场开工", reservation_status=r["status"])
+        _require(now >= r["start"], 409, "预约尚未开始，不能到场",
+                 start=r["start"], now=now)
+        _require(now < r["end"], 409, "预约已到期末，不能到场", end=r["end"], now=now)
+        _require(workstation in r["workstations"], 409,
+                 "该工位不在本预约允许的工位内", allowed=r["workstations"])
+        if r["status"] == "checked_in":
+            _require(r["active_order"] is None, 409,
+                     "本预约已有实际在用的工单；同一时间最多一笔",
+                     active_order=r["active_order"])
+            _require(workstation == r["actual"], 409,
+                     "首次到场后实际工位已锁定，只能在原工位再次开工",
+                     locked_workstation=r["actual"])
+        _require(order_id not in self.orders, 409,
+                 "工单号已在用: %s" % order_id)
+
+        states = self._remaining_states()
+        active = self._reservations_active(now)
+        ok, assignment = self._commitments_ok(
+            states, active, self._temp_orders(), now,
+            force={reservation_id: workstation})
+        _require(ok, 409,
+                 "以该工位兑现本预约后，其他承诺无法同时满足",
+                 checked_states=states)
+
+        order = {
+            "order_id": order_id, "workstation": workstation,
+            "demand": r["demand"], "team_id": r["team_id"],
+            "opened_at": now, "reservation_id": reservation_id,
+        }
+        self.orders[order_id] = order
+        r["status"] = "checked_in"
+        r["actual"] = workstation
+        r["active_order"] = order_id
+        if order_id not in r["orders"]:
+            r["orders"].append(order_id)
+
+        response = {
+            "accepted": True,
+            "reservation": self._reservation_view(r, now),
+            "order": dict(order),
+            "chosen_assignment": dict(assignment),
+            "checked_states": states,
+        }
+        self.checkins[request_id] = {
+            "fingerprint": fingerprint, "response": copy.deepcopy(response)}
+        self._save()
+        return response
+
+    def cancel_reservation(self, reservation_id):
+        """没有在用预约工单时取消预约，释放余下承诺。"""
+        self.sweep()
+        r = self.reservations.get(reservation_id)
+        _require(r is not None, 404, "预约不存在: %s" % reservation_id)
+        if r["status"] == "cancelled":
+            view = self._reservation_view(r)
+            view["duplicate"] = True
+            return view
+        _require(r["status"] != "completed", 409, "预约已结束，不能取消",
+                 reservation_status=r["status"])
+        _require(r["active_order"] is None, 409,
+                 "仍有实际在用的预约工单，不能取消（请先关停工单）",
+                 active_order=r["active_order"])
+        r["status"] = "cancelled"
+        r["cancelled_at"] = self._now()
+        self._save()
+        return self._reservation_view(r)
+
     # ---------------- 工单 ----------------
 
     def add_order(self, order_id, workstation, demand, team_id=None):
+        self.sweep()
         _require(self.network is not None, 409, "尚未登记管网")
         _require(isinstance(order_id, str) and order_id, 400,
                  "需要唯一工单号 order_id（非空字符串）")
@@ -319,20 +682,30 @@ class Store:
         _require(isinstance(workstation, str)
                  and workstation in self.network["workstations"], 400,
                  "未知工位: %r" % (workstation,))
-        _require(_is_int(demand) and demand > 0, 400, "所需风量 demand 必须是正整数")
+        _require(_is_int(demand) and demand >= 1, 400, "所需风量 demand 必须是正整数")
         if self.billing is not None:
             _require(isinstance(team_id, str) and team_id, 400,
                      "已开账：开工申请必须带班组编号 team_id（非空字符串）")
         elif team_id is not None:
             _require(isinstance(team_id, str) and team_id, 400,
                      "team_id 必须是非空字符串")
-        candidate = list(self.orders.values()) + [
-            {"workstation": workstation, "demand": demand}]
+        candidate = {"order_id": order_id, "workstation": workstation,
+                     "demand": demand}
+        reservations = self._reservations_active(self._now())
         states = self._remaining_states()
-        bad = [st for st in states if not self._feasible(st, candidate)]
-        _require(not bad, 409,
-                 "供风不可行：在某些仍可能经过的风门位置组合下无法同时保障新旧工单",
-                 infeasible_states=bad, checked_states=states)
+        if reservations:
+            ok, assignment = self._commitments_ok(
+                states, reservations, self._temp_orders() + [candidate])
+            _require(ok, 409,
+                     "供风不可行：在某些仍可能经过的风门位置组合下，"
+                     "临时工单无法与已预约风量同时得到保障",
+                     checked_states=states)
+        else:
+            bad = [st for st in states
+                   if not self._feasible(st, list(self.orders.values()) + [candidate])]
+            _require(not bad, 409,
+                     "供风不可行：在某些仍可能经过的风门位置组合下无法同时保障新旧工单",
+                     infeasible_states=bad, checked_states=states)
         order = {"order_id": order_id, "workstation": workstation, "demand": demand,
                  "team_id": team_id, "opened_at": self._now()}
         self.orders[order_id] = order
@@ -341,31 +714,118 @@ class Store:
 
     def close_order(self, order_id):
         order = self.orders.pop(order_id, None)
-        _require(order is not None, 404, "工单不存在或已关停: %s" % (order_id,))
+        if order is None:
+            for rec in reversed(self.order_history):
+                if rec.get("order_id") == order_id \
+                        and rec.get("reservation_id") \
+                        and rec.get("auto_closed"):
+                    # 迟到或重启后的关停请求：预约期末已按实际关停时刻记账
+                    return {"closed": order_id, "released": rec, "duplicate": True}
+            _require(order is not None, 404, "工单不存在或已关停: %s" % (order_id,))
         record = dict(order)
         record["closed_at"] = self._now()
         self.order_history.append(record)  # 关停后仍须可用于结算；复用工单号即另一次作业
+        rid = order.get("reservation_id")
+        if rid:
+            r = self.reservations.get(rid)
+            if r is not None and r["active_order"] == order_id:
+                r["active_order"] = None  # 余下预约仍有效，可在原工位再次开工
         self._save()
         return {"closed": order_id, "released": order}
 
     # ---------------- 换位规划 ----------------
 
+    def _state_ok(self, state, reservations, orders):
+        """一组风门位置下，全部承诺是否仍有可行的工位分配。"""
+        if reservations:
+            return self._commitments_ok([state], reservations, orders,
+                                        force=None)[0]
+        return self._feasible(state, orders)
+
     def _plan_path(self, target):
-        """BFS 找一条从确认位置到目标位置、每步前后都可保障当前工单的拨动序列。"""
+        """BFS 找一条从确认位置到目标位置、每步前后都可保障当前工单的拨动序列。
+
+        有有效预约时，须存在一份工位分配贯穿整个步序（每步、每个位置都可行）；
+        满足合同的任一步序均可。没有预约时沿用逐位置最大流（旧语义不变）。
+        """
         dampers = sorted(self.network["dampers"])
         start = tuple(self.positions[d] for d in dampers)
         goal = tuple(target[d] for d in dampers)
-        orders = list(self.orders.values())
+        orders = self._temp_orders()
+        reservations = self._reservations_active()
+        now = self._now()
         cache = {}
+        candidates = list(self._assignments(reservations)) if reservations else []
 
+        # 没有预约时沿用逐位置最大流（旧语义不变）；有预约时在
+        # (位置组合, 工位分配) 联合空间上 BFS，同一份分配贯穿整个步序。
         def ok(state):
             if state not in cache:
-                cache[state] = self._feasible(dict(zip(dampers, state)), orders)
+                pos = dict(zip(dampers, state))
+                if not reservations:
+                    cache[state] = self._feasible(pos, orders)
+                else:
+                    cache[state] = any(
+                        self._assignment_ok([pos], reservations, orders, a, now)
+                        for a in candidates)
             return cache[state]
 
-        _require(ok(start), 409, "当前确认位置已无法保障开工工单，不能开始换位")
-        _require(ok(goal), 409, "目标风门位置无法保障当前全部开工工单",
+        _require(ok(start), 409, "当前确认位置已无法保障开工工单与预约，不能开始换位")
+        _require(ok(goal), 409, "目标风门位置无法保障当前全部开工工单与预约",
                  reason="target_infeasible", target=target)
+
+        if reservations:
+            # 在 (位置组合, 工位分配) 联合空间上 BFS：每一步都保持同一份分配，
+            # 得到的路径天然贯穿一个分配；任一满足合同的步序即可。
+            assign_cache = {}
+
+            def ok_assign(state, a):
+                key = (state, tuple(sorted(a.items()))
+                       if isinstance(a, dict) else a)
+                if key not in assign_cache:
+                    assign_cache[key] = self._assignment_ok(
+                        [dict(zip(dampers, state))], reservations, orders, a, now)
+                return assign_cache[key]
+
+            start_nodes = [(start, ai) for ai, a in enumerate(candidates)
+                           if ok_assign(start, a)]
+            goal_nodes = [(goal, ai) for ai, a in enumerate(candidates)
+                          if ok_assign(goal, a)]
+            prev = {}
+            q = deque()
+            for node in start_nodes:
+                prev[node] = None
+                q.append(node)
+            found = None
+            while q and found is None:
+                state, ai = q.popleft()
+                if state == goal:
+                    found = (state, ai)
+                    break
+                a = candidates[ai]
+                for i in range(len(dampers)):
+                    ns = state[:i] + (1 - state[i],) + state[i + 1:]
+                    node = (ns, ai)
+                    if node not in prev and ok_assign(ns, a):
+                        prev[node] = (state, ai)
+                        q.append(node)
+            _require(found is not None, 409,
+                     "两端都可供风，但没有步序能由同一份工位分配贯穿保障",
+                     reason="no_shared_assignment" if goal_nodes else "no_path",
+                     start=dict(zip(dampers, start)), target=target)
+            path, shared = [], dict(candidates[found[1]])
+            node = found
+            while node is not None:
+                path.append(node[0])
+                node = prev[node]
+            path.reverse()
+            instructions = []
+            for k in range(1, len(path)):
+                i = next(i for i in range(len(dampers))
+                         if path[k - 1][i] != path[k][i])
+                instructions.append({"damper": dampers[i], "position": path[k][i]})
+            states = [dict(zip(dampers, s)) for s in path]
+            return instructions, states, shared
 
         prev = {start: None}
         q = deque([start])
@@ -390,14 +850,28 @@ class Store:
             p = prev[s]
             s = p[0] if p else None
         path.reverse()
+        shared = {}
+        if reservations:
+            # 同一条分配须贯穿整个步序；选一份满足全部步序状态的分配。
+            selected = None
+            for a in candidates:
+                if all(self._assignment_ok([dict(zip(dampers, s))], reservations,
+                                           orders, a, now) for s in path):
+                    selected = a
+                    break
+            _require(selected is not None, 409,
+                     "找不到能贯穿整个换位步序的工位分配", reason="no_shared_assignment",
+                     target=target)
+            shared = dict(selected)
         instructions = []
         for k in range(1, len(path)):
             i = prev[path[k]][1]
             instructions.append({"damper": dampers[i], "position": path[k][i]})
         states = [dict(zip(dampers, s)) for s in path]
-        return instructions, states
+        return instructions, states, shared
 
     def create_session(self, target):
+        self.sweep()
         _require(self.network is not None, 409, "尚未登记管网")
         if self.session and self.session["status"] == "active":
             raise ApiError(409, "已有进行中的换位，同一时间只办理一套；请先等待其结束或终止它",
@@ -411,7 +885,7 @@ class Store:
         _require(all(v in (0, 1) for v in target.values()), 400, "目标位置只能是 0 或 1")
         target = {d: target[d] for d in sorted(dampers)}
 
-        instructions, states = self._plan_path(target)
+        instructions, states, shared = self._plan_path(target)
         if self.session is not None:
             self.archive.append(self.session)
         self.session_seq += 1
@@ -432,6 +906,7 @@ class Store:
             "pending": False,          # 是否有已领取而未回报的指令
             "history": [],             # 回执历史（简要）
             "responses": {},           # instruction_id -> 原始应答（幂等重放用）
+            "shared_assignment": shared,  # 贯穿整个步序的预约工位分配（无预约时 {}）
         }
         self._save()
         return self._session_view(self.session)
@@ -589,6 +1064,9 @@ class Store:
         每条作业为半开区间 [opened_at, closed_at)；仍在开工的工单没有 closed_at，
         分摊时计至所算区间的末端。开账前的作业（无开工时间或无班组）不参与分摊，
         且其区间本就不与任何账期重叠。
+
+        预约工单的实际关停时刻由预约期末决定（见 sweep）：迟到关停或重启时，
+        历史记录里记的仍是预约期末，因此未到场与关停后的保留时间都不计费。
         """
         jobs = []
         for o in self.order_history:
@@ -598,6 +1076,18 @@ class Store:
             if o.get("opened_at") is not None and o.get("team_id"):
                 jobs.append(o)
         return jobs
+
+    def _effective_end(self, job, default):
+        """作业的计费终止：已关停时刻；在用工单计至 default。
+        预约工单再以预约期末为硬上限（迟到关停或重启时亦然）。"""
+        end = job.get("closed_at")
+        rid = job.get("reservation_id")
+        if rid is not None:
+            r = self.reservations.get(rid)
+            if r is not None:
+                cap = r["end"]
+                end = cap if end is None else min(end, cap)
+        return default if end is None else min(end, default)
 
     @staticmethod
     def _split_amount(amount, weights):
@@ -636,8 +1126,7 @@ class Store:
             amount = units * price
             weights = {}
             for o in jobs:
-                o_end = o.get("closed_at")
-                o_end = t1 if o_end is None else min(o_end, t1)  # 在用工单计至段末
+                o_end = self._effective_end(o, t1)  # 在用工单计至段末；预约工单另受期末上限
                 overlap = o_end - max(o["opened_at"], t0)
                 if overlap > 0:
                     weights[o["team_id"]] = \
@@ -792,6 +1281,7 @@ class Store:
                 if s["status"] == "active" and s["cursor"] < len(s["instructions"])
                 else None),
             "history": s["history"],
+            "shared_assignment": s.get("shared_assignment") or {},
             "remaining_states": s["states"][s["cursor"]:] if s["status"] == "active" else [],
         }
 
@@ -800,10 +1290,14 @@ class Store:
         return self._session_view(self.session)
 
     def state_view(self):
+        self.sweep()
         return {
             "network_registered": self.network is not None,
             "confirmed_positions": dict(self.positions),
             "orders": list(self.orders.values()),
+            "reservations": [self._reservation_view(r) for r in
+                             sorted(self.reservations.values(),
+                                    key=lambda x: x["id"])],
             "pending_instruction": (
                 self.session["instructions"][self.session["cursor"]]
                 if self.session and self.session["status"] == "active"
@@ -827,15 +1321,19 @@ class Store:
         return self.network
 
     def check_feasibility(self, positions):
+        self.sweep()
         _require(self.network is not None, 409, "尚未登记管网")
         dampers = self.network["dampers"]
         _require(isinstance(positions, dict) and set(positions) == set(dampers)
                  and all(v in (0, 1) for v in positions.values()), 400,
                  "positions 必须恰好给出全部风门的 0/1 位置")
-        orders = list(self.orders.values())
+        orders = self._temp_orders()
+        reservations = self._reservations_active()
         return {
             "positions": positions,
-            "feasible": self._feasible(positions, orders),
-            "orders": orders,
-            "total_demand": sum(o["demand"] for o in orders),
+            "feasible": self._state_ok(positions, reservations, orders),
+            "orders": list(self.orders.values()),
+            "reservations": [self._reservation_view(r) for r in reservations],
+            "total_demand": sum(o["demand"] for o in orders)
+                            + sum(r["demand"] for r in reservations),
         }

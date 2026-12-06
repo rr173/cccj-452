@@ -19,7 +19,8 @@ import unittest
 
 import core
 from client import RunningServer, call
-from samples import chain_network, flip_network, xor_network
+from samples import (chain_network, flip_network, split_network, twin_network,
+                     xor_network)
 
 
 class DustCtlHttpTest(unittest.TestCase):
@@ -787,6 +788,488 @@ class BillingTest(unittest.TestCase):
         # 旧文件里的换位/工单功能照常
         code, r = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
         self.assertEqual(code, 201)
+
+
+class ReservationTest(unittest.TestCase):
+    """预约、到场、改派、未来预约与结算：独立服务 + 可推进假时钟。"""
+
+    T0 = 2_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmp.name, "state.json")
+        self.now = [self.T0]
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+        call(self.base, "POST", "/reset")
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    def tick(self, seconds):
+        self.now[0] += seconds
+        return self.now[0]
+
+    def reserve(self, rid, demand, workstations, start, end, team="A"):
+        return call(self.base, "POST", "/reservations",
+                    {"reservation_id": rid, "team_id": team, "demand": demand,
+                     "workstations": workstations, "start": start, "end": end})
+
+    def checkin(self, rid, request_id, workstation, order_id):
+        return call(self.base, "POST", "/reservations/%s/checkin" % rid,
+                    {"request_id": request_id, "workstation": workstation,
+                     "order_id": order_id})
+
+    def restart(self):
+        self.server.stop()
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+
+    # ---------- 受理校验 ----------
+
+    def test_reservation_validation(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        bad = [
+            {"reservation_id": "R1", "team_id": "A", "demand": 0,
+             "workstations": ["WS1"], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "", "demand": 5,
+             "workstations": ["WS1"], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": [], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["WS1", "WS2", "WS1"], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["WS1", "WS1"], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["NOPE"], "start": t, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["WS1"], "start": t - 1, "end": t + 10},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["WS1"], "start": t, "end": t},
+            {"reservation_id": "R1", "team_id": "A", "demand": 5,
+             "workstations": ["WS1"], "start": t, "end": t - 5},
+        ]
+        for body in bad:
+            code, _ = call(self.base, "POST", "/reservations", body)
+            self.assertEqual(code, 400, body)
+        code, _ = self.reserve("R1", 5, ["WS1"], t, t + 10)
+        self.assertEqual(code, 201)
+
+    def test_reservation_idempotent_replay_and_conflict(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        code, first = self.reserve("R1", 4, ["WS2", "WS1"], t, t + 30)
+        self.assertEqual(code, 201)
+        # 工位列表顺序不算内容变化
+        code, again = self.reserve("R1", 4, ["WS1", "WS2"], t, t + 30)
+        self.assertEqual(code, 201)
+        self.assertTrue(again["duplicate"])
+        self.assertEqual(again["reservation_id"], "R1")
+        # 异内容报冲突
+        code, _ = self.reserve("R1", 5, ["WS1", "WS2"], t, t + 30)
+        self.assertEqual(code, 409)
+
+    # ---------- 共同保障：共用工位、时段互不占用 ----------
+
+    def test_shared_supply_and_time_separation(self):
+        call(self.base, "POST", "/network", twin_network())  # 两工位共用 10 风量
+        t = self.T0
+        code, _ = self.reserve("R1", 6, ["WS1"], t, t + 30)
+        self.assertEqual(code, 201)
+        # 同一时段共用工位：6 + 4 = 10 可行
+        code, r = self.reserve("R2", 4, ["WS1"], t, t + 30)
+        self.assertEqual(code, 201)
+        self.assertIn("R2", r["chosen_assignment"])
+        # 再加 1 就超载 → 拒绝
+        code, _ = self.reserve("R3", 1, ["WS1"], t, t + 30)
+        self.assertEqual(code, 409)
+        # 相邻时段不互占：R3 从 R1/R2 结束处开始
+        code, _ = self.reserve("R3", 10, ["WS1"], t + 30, t + 60)
+        self.assertEqual(code, 201)
+        # 两笔不同预约同一时段共用工位时，合计不得超过管网能力
+        code, _ = self.reserve("R4", 3, ["WS2"], t + 30, t + 60)
+        self.assertEqual(code, 409)   # 10 + 3 > 10
+
+    # ---------- 改派腾出名额 ----------
+
+    def test_reassignment_frees_the_other_workstation(self):
+        call(self.base, "POST", "/network", split_network())  # 两台独立集尘机
+        t = self.T0
+        # 预留两工位（都可用）：预约改派到 WS1 后腾出 WS2 给临时工单
+        code, _ = self.reserve("R1", 10, ["WS1", "WS2"], t, t + 30)
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T1", "workstation": "WS2", "demand": 10,
+                        "team_id": "B"})
+        self.assertEqual(code, 201)
+        # 两台集尘机各已满
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T2", "workstation": "WS1", "demand": 1,
+                        "team_id": "B"})
+        self.assertEqual(code, 409)
+        call(self.base, "POST", "/orders/T1/close")
+        # 有有效预约时拒绝重登管网
+        code, _ = call(self.base, "POST", "/network", split_network())
+        self.assertEqual(code, 409)
+        # 取消预约（已在用工单已关停）后释放承诺，才可重登
+        code, _ = call(self.base, "POST", "/reservations/R1/cancel")
+        self.assertEqual(code, 200)
+        code, _ = call(self.base, "POST", "/network", split_network())
+        self.assertEqual(code, 201)
+        # 对照：预约只留 WS1（不再有改派余地），WS1 的临时工单仍被拒
+        code, _ = self.reserve("R2", 10, ["WS1"], t, t + 30)
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T3", "workstation": "WS1", "demand": 1,
+                        "team_id": "B"})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T4", "workstation": "WS2", "demand": 10,
+                        "team_id": "B"})
+        self.assertEqual(code, 201)
+
+    # ---------- 未来预约让现场操作被拒 ----------
+
+    def test_future_reservation_blocks_indefinite_order(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        # 未来时段的预约（尚未开始）
+        code, _ = self.reserve("RF", 10, ["WS1"], t + 100, t + 200)
+        self.assertEqual(code, 201)
+        # 没有预定结束时间的临时工单覆盖所有未来时段 → 与未来预约冲突
+        code, r = call(self.base, "POST", "/orders",
+                       {"order_id": "T1", "workstation": "WS1", "demand": 5,
+                        "team_id": "B"})
+        self.assertEqual(code, 409)
+        self.assertIn("预约", r["error"])
+        # 另一台独立集尘机上的工单不受影响
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T2", "workstation": "WS2", "demand": 10,
+                        "team_id": "B"})
+        self.assertEqual(code, 201)
+        call(self.base, "POST", "/orders/T2/close")
+        # 取消未来预约后即可开工
+        code, _ = call(self.base, "POST", "/reservations/RF/cancel")
+        self.assertEqual(code, 200)
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T3", "workstation": "WS1", "demand": 5,
+                        "team_id": "B"})
+        self.assertEqual(code, 201)
+
+    # ---------- 到场、锁定工位、再次开工 ----------
+
+    def test_checkin_locks_workstation_and_allows_reopen(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        code, _ = self.reserve("R1", 6, ["WS1", "WS2"], t + 10, t + 60)
+        self.assertEqual(code, 201)
+        # 尚未开始 → 不能到场
+        code, _ = self.checkin("R1", "C0", "WS1", "O0")
+        self.assertEqual(code, 409)
+        self.tick(10)
+        # 不在允许工位 → 拒绝
+        code, _ = self.checkin("R1", "C1", "WS3", "O1")
+        self.assertEqual(code, 409)
+        # 正常到场开工
+        code, r = self.checkin("R1", "C2", "WS1", "O2")
+        self.assertEqual(code, 201)
+        self.assertEqual(r["order"]["reservation_id"], "R1")
+        self.assertEqual(r["order"]["demand"], 6)
+        self.assertEqual(r["order"]["opened_at"], t + 10)
+        _, st = call(self.base, "GET", "/reservations/R1")
+        self.assertEqual(st["status"], "checked_in")
+        self.assertEqual(st["locked_workstation"], "WS1")
+        self.assertEqual(st["active_order"]["order_id"], "O2")
+        # 同一预约同一时间最多一笔在用工单
+        code, _ = self.checkin("R1", "C3", "WS1", "O3")
+        self.assertEqual(code, 409)
+        # 首次到场后锁定实际工位：换到 WS2 开新单被拒；WS1 可再次开工
+        call(self.base, "POST", "/orders/O2/close")
+        code, _ = self.checkin("R1", "C4", "WS2", "O4")
+        self.assertEqual(code, 409)
+        code, r = self.checkin("R1", "C5", "WS1", "O5")
+        self.assertEqual(code, 201)
+        self.assertEqual(r["reservation"]["locked_workstation"], "WS1")
+        # 到场请求幂等：同号同内容取回首结果，异内容冲突
+        code, r2 = self.checkin("R1", "C5", "WS1", "O5")
+        self.assertEqual(code, 201)
+        self.assertTrue(r2["duplicate"])
+        code, _ = self.checkin("R1", "C5", "WS1", "O6")
+        self.assertEqual(code, 409)
+
+    def test_checkin_rejected_if_other_commitments_break(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        # R1 两工位都可用；R2 只能用 WS1
+        code, _ = self.reserve("R1", 6, ["WS1", "WS2"], t, t + 60)
+        self.assertEqual(code, 201)
+        code, _ = self.reserve("R2", 6, ["WS1"], t, t + 60, team="B")
+        self.assertEqual(code, 201)   # R1 改派到 WS2 后可行
+        # R1 一旦到场锁到 WS1 就冲突 → 拒绝
+        code, r = self.checkin("R1", "C1", "WS1", "O1")
+        self.assertEqual(code, 409)
+        self.assertIn("无法同时满足", r["error"])
+        # 锁到 WS2 则可行
+        code, r = self.checkin("R1", "C3", "WS2", "O3")
+        self.assertEqual(code, 201)
+        self.assertEqual(r["chosen_assignment"], {"R1": "WS2", "R2": "WS1"})
+
+    # ---------- 上限：最多十笔 ----------
+
+    def test_at_most_ten_outstanding_reservations(self):
+        call(self.base, "POST", "/network", twin_network())  # 共用 10 风量
+        t = self.T0
+        # 每笔 1 风量、相邻时段互不占用：十笔恰好可行
+        for i in range(10):
+            code, _ = self.reserve("R%d" % i, 1, ["WS1"],
+                                  t + 10 * i, t + 10 * i + 10)
+            self.assertEqual(code, 201, i)
+        # 第十一笔被上限拒绝（哪怕时段不冲突）
+        code, r = self.reserve("R10", 1, ["WS1"], t + 200, t + 210)
+        self.assertEqual(code, 409)
+        self.assertIn("上限", r["error"])
+        # 取消一笔后名额腾出
+        code, _ = call(self.base, "POST", "/reservations/R0/cancel")
+        self.assertEqual(code, 200)
+        code, _ = self.reserve("R10", 1, ["WS1"], t + 200, t + 210)
+        self.assertEqual(code, 201)
+        # 已到期末的预约自动结束、不再占名额
+        self.tick(55)   # 现在 = t+55：R1..R4 已到期末，R5 仍在区间内
+        code, _ = self.reserve("R11", 1, ["WS1"], t + 300, t + 310)
+        self.assertEqual(code, 201)
+        rv = call(self.base, "GET", "/reservations")[1]["reservations"]
+        self.assertEqual([r["reservation_id"] for r in rv
+                          if r["status"] in ("reserved", "checked_in")],
+                         ["R10", "R11", "R5", "R6", "R7", "R8", "R9"])
+
+    # ---------- 到期自动结束、计费口径 ----------
+
+    def test_expiry_auto_close_and_billing_window(self):
+        call(self.base, "POST", "/network", split_network())
+        code, _ = call(self.base, "POST", "/billing/open",
+                       {"initial_reading": 0, "price": 10})
+        self.assertEqual(code, 201)
+        t = self.T0
+        # 预约 [t+10, t+40)；未到场的保留时间不计费，只计实际开工到期末
+        code, _ = self.reserve("R1", 2, ["WS1"], t + 10, t + 40)
+        self.assertEqual(code, 201)
+        self.tick(10)
+        code, _ = self.checkin("R1", "C1", "WS1", "O1")
+        self.assertEqual(code, 201)
+        self.assertEqual(call(self.base, "GET", "/state")[1]["orders"][0]["opened_at"],
+                         t + 10)
+        # 现场不主动关停；时间越过期末后读表并关账
+        self.tick(50)                       # 现在 = t+60，已过期末 t+40
+        code, _ = call(self.base, "POST", "/billing/readings",
+                       {"time": t + 60, "value": 3})
+        self.assertEqual(code, 201)
+        code, bill = call(self.base, "POST", "/billing/close", {"end": t + 60})
+        self.assertEqual(code, 201)
+        # 只计 [t+10, t+40) 的 30 秒：2 风量 × 30 秒为唯一权重
+        self.assertEqual(bill["team_shares"], {"A": 30})
+        self.assertEqual(bill["common_share"], 0)
+        # 预约已自动结束，在用工单也已按期末关停
+        rv = call(self.base, "GET", "/reservations/R1")[1]
+        self.assertEqual(rv["status"], "completed")
+        self.assertIsNone(rv["active_order"])
+        self.assertEqual(call(self.base, "GET", "/state")[1]["orders"], [])
+        # 迟到的关停请求取回同一笔（实际关停时刻仍是预约期末）
+        code, r = call(self.base, "POST", "/orders/O1/close")
+        self.assertEqual(code, 200)
+        self.assertTrue(r.get("duplicate"))
+        self.assertEqual(r["released"]["closed_at"], t + 40)
+
+    def test_cancel_requires_no_active_order(self):
+        call(self.base, "POST", "/network", split_network())
+        t = self.T0
+        code, _ = self.reserve("R1", 5, ["WS1"], t, t + 60)
+        self.assertEqual(code, 201)
+        code, _ = self.checkin("R1", "C1", "WS1", "O1")
+        self.assertEqual(code, 201)
+        # 有在用工单时不能取消
+        code, _ = call(self.base, "POST", "/reservations/R1/cancel")
+        self.assertEqual(code, 409)
+        # 关停后可取消，余下承诺释放
+        call(self.base, "POST", "/orders/O1/close")
+        code, _ = call(self.base, "POST", "/reservations/R1/cancel")
+        self.assertEqual(code, 200)
+        code, _ = call(self.base, "POST", "/reservations/R1/checkin",
+                       {"request_id": "C2", "workstation": "WS1", "order_id": "O2"})
+        self.assertEqual(code, 409)   # 已取消
+        # 取消可重试（幂等）
+        code, r = call(self.base, "POST", "/reservations/R1/cancel")
+        self.assertEqual(code, 200)
+        self.assertTrue(r.get("duplicate"))
+
+    # ---------- 重启后续跑、重置保护 ----------
+
+    def test_restart_keeps_reservations_and_receipts(self):
+        with tempfile.TemporaryDirectory() as d:
+            sf = os.path.join(d, "state.json")
+            now = [self.T0]
+            s1 = RunningServer(sf, now_fn=lambda: now[0])
+            try:
+                call(s1.base, "POST", "/network", split_network())
+                code, _ = call(s1.base, "POST", "/reservations",
+                               {"reservation_id": "R1", "team_id": "A",
+                                "demand": 6, "workstations": ["WS1", "WS2"],
+                                "start": now[0], "end": now[0] + 60})
+                self.assertEqual(code, 201)
+                code, first = call(s1.base, "POST", "/reservations/R1/checkin",
+                                   {"request_id": "C1", "workstation": "WS1",
+                                    "order_id": "O1"})
+                self.assertEqual(code, 201)
+            finally:
+                s1.stop()
+            # 重启：同一批承诺继续兑现
+            s2 = RunningServer(sf, now_fn=lambda: now[0])
+            try:
+                code, st = call(s2.base, "GET", "/state")
+                self.assertEqual(code, 200)
+                r = st["reservations"][0]
+                self.assertEqual(r["status"], "checked_in")
+                self.assertEqual(r["locked_workstation"], "WS1")
+                self.assertEqual(r["active_order"]["order_id"], "O1")
+                # 同号同内容到场重送取回首次结果
+                code, again = call(s2.base, "POST", "/reservations/R1/checkin",
+                                   {"request_id": "C1", "workstation": "WS1",
+                                    "order_id": "O1"})
+                self.assertEqual(code, 201)
+                self.assertTrue(again["duplicate"])
+                # 预约仍在：重置被拒绝
+                code, _ = call(s2.base, "POST", "/reset")
+                self.assertEqual(code, 409)
+                # 重登管网同样被拒绝
+                code, _ = call(s2.base, "POST", "/network", split_network())
+                self.assertEqual(code, 409)
+            finally:
+                s2.stop()
+
+    # ---------- 换位：同一分配贯穿步序、含已领未回的两侧 ----------
+
+    def _phase_network(self):
+        """D1=0 时 WS1 只能走 VAC1、WS2 只能走 VAC2；D1=1 时两台都要经过 VAC1。
+
+        于是预约在 D1=0 下必须分开占两台（各 10），在 D1=1 下总需求只能是 10。
+        """
+        return {
+            "dampers": {"D1": {"position": 0}},
+            "workstations": {"WS1": "W1", "WS2": "W2"},
+            "collectors": {"VAC1": {"node": "C1", "capacity": 10},
+                           "VAC2": {"node": "C2", "capacity": 10}},
+            "segments": [
+                {"id": "s1", "from": "W1", "to": "C1", "capacity": 10,
+                 "gate": {"damper": "D1", "position": 0}},
+                {"id": "s2", "from": "W2", "to": "C2", "capacity": 10,
+                 "gate": {"damper": "D1", "position": 0}},
+                {"id": "s3", "from": "W1", "to": "C1", "capacity": 10,
+                 "gate": {"damper": "D1", "position": 1}},
+                {"id": "s4", "from": "W2", "to": "C1", "capacity": 10,
+                 "gate": {"damper": "D1", "position": 1}},
+            ],
+        }
+
+    def test_reposition_requires_shared_assignment_across_steps(self):
+        call(self.base, "POST", "/network", self._phase_network())
+        t = self.T0
+        code, _ = self.reserve("R1", 10, ["WS1"], t, t + 60)
+        self.assertEqual(code, 201)
+        code, _ = self.reserve("R2", 10, ["WS2"], t, t + 60, team="B")
+        self.assertEqual(code, 201)   # D1=0 下各走一台，恰好可行
+        # D1=1 时两台都汇到 VAC1，20 > 10：目标不可行
+        code, r = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
+        self.assertEqual(code, 409)
+        self.assertEqual(r.get("reason"), "target_infeasible")
+        # 目标 D1=0（原地）不需要步序
+        code, sess = call(self.base, "POST", "/sessions", {"target": {"D1": 0}})
+        self.assertEqual(code, 201)
+        self.assertEqual(sess["status"], "completed")
+
+    def test_reposition_shared_assignment_and_pending_side(self):
+        call(self.base, "POST", "/network", self._phase_network())
+        t = self.T0
+        # 一笔 10 风量的预约留在 WS2；WS1 空着 → 两种位置下都可行
+        code, _ = self.reserve("R1", 9, ["WS2"], t, t + 60)
+        self.assertEqual(code, 201)
+        # 领取指令后不回报：已拨（D1=1）与未拨（D1=0）两侧都要保障
+        code, sess = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
+        self.assertEqual(code, 201)
+        self.assertEqual(sess["shared_assignment"], {"R1": "WS2"})
+        code, r = call(self.base, "POST", "/sessions/current/fetch")
+        self.assertEqual(code, 200)
+        instr = r["instruction"]
+        # 回包延迟期间，临时工单 WS1=1 仍可行（两侧都满足：9 与 1 分走/合流均为 10）
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T1", "workstation": "WS1", "demand": 1,
+                        "team_id": "B"})
+        self.assertEqual(code, 201)
+        # T2=2：D1=1 时合流 9+2 > 10 → 未来可能经过的位置保障不了 → 拒绝
+        code, r = call(self.base, "POST", "/orders",
+                       {"order_id": "T2", "workstation": "WS1", "demand": 2,
+                        "team_id": "B"})
+        self.assertEqual(code, 409)
+        # 临时工单 WS2 与 R1 同工位冲突（两侧都不行）
+        code, _ = call(self.base, "POST", "/orders",
+                       {"order_id": "T3", "workstation": "WS2", "demand": 1,
+                        "team_id": "B"})
+        self.assertEqual(code, 409)
+        code, r = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": instr["id"], "result": "flipped"})
+        self.assertEqual(code, 200)
+
+    # ---------- 并发：同时到达的预约得到某个完整先后顺序 ----------
+
+    def test_concurrent_reservations_serialized(self):
+        call(self.base, "POST", "/network", twin_network())  # 共用 10 风量
+        t = self.T0
+        barrier = threading.Barrier(5)
+        results, lock = [], threading.Lock()
+
+        def worker(i):
+            barrier.wait()
+            code, _ = self.reserve("K%d" % i, 3, ["WS1"], t, t + 30)
+            with lock:
+                results.append(code)
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(5)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        self.assertEqual(sorted(results), [201, 201, 201, 409, 409])
+        rv = call(self.base, "GET", "/reservations")[1]["reservations"]
+        self.assertEqual(len(rv), 3)
+
+    def test_reposition_requires_one_assignment_through_whole_sequence(self):
+        """每一步各自都有分配，但没有一份分配能贯穿整条步序 → 拒绝。"""
+        # D1=0 时只有 WS1 的支路连通（20 风量）；D1=1 时只有 WS2 的支路连通。
+        call(self.base, "POST", "/network", {
+            "dampers": {"D1": {"position": 0}},
+            "workstations": {"WS1": "W1", "WS2": "W2"},
+            "collectors": {"VAC": {"node": "C", "capacity": 20}},
+            "segments": [
+                {"id": "s1", "from": "W1", "to": "C", "capacity": 20,
+                 "gate": {"damper": "D1", "position": 0}},
+                {"id": "s2", "from": "W2", "to": "C", "capacity": 20,
+                 "gate": {"damper": "D1", "position": 1}},
+            ],
+        })
+        t = self.T0
+        # 两笔预约都可在任一工位兑现，各 10 风量。
+        code, _ = self.reserve("R1", 10, ["WS1", "WS2"], t, t + 60)
+        self.assertEqual(code, 201)
+        code, _ = self.reserve("R2", 10, ["WS1", "WS2"], t, t + 60, team="B")
+        self.assertEqual(code, 201)
+        # 两个端点各自都有可行的工位分配（两笔都放到当时连通的那个工位）
+        for pos in ({"D1": 0}, {"D1": 1}):
+            code, r = call(self.base, "POST", "/feasibility", {"positions": pos})
+            self.assertTrue(r["feasible"], pos)
+        # 但没有一份分配能从 D1=0 贯穿到 D1=1：起点只能都在 WS1，终点只能都在 WS2
+        code, r = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
+        self.assertEqual(code, 409)
+        self.assertEqual(r.get("reason"), "no_shared_assignment")
 
 
 if __name__ == "__main__":

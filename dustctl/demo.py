@@ -6,8 +6,10 @@
 
 场景一：一套两端都可供风的换位为何仍可能遭拒；
 场景二：回包延迟期间如何接纳一笔可保障的开工申请；
-场景三：历史读数补录后，两个班组之间的电费如何转移；
-场景四：出过一次差额后再更正，下一期如何结清。
+场景三：未来预约为何会拒绝一笔没有预定结束时间的临时工单；
+场景四：改派怎样腾出另一个工位、共用工位如何同时兑现；
+场景五：历史读数补录后，两个班组之间的电费如何转移；
+场景六：出过一次差额后再更正，下一期如何结清。
 """
 
 import json
@@ -15,7 +17,7 @@ import os
 import tempfile
 
 from client import RunningServer, call
-from samples import flip_network, xor_network
+from samples import flip_network, split_network, twin_network, xor_network
 
 
 def show(title, obj):
@@ -84,10 +86,112 @@ def scenario_pending(base):
     show("回执历史", st["session"]["history"])
 
 
+def scenario_future_reservation(base, now):
+    print()
+    print("=" * 76)
+    print("场景三：提前预约占住未来时段，没有预定结束时间的临时工单被拒")
+    print("=" * 76)
+    print("管网：WS1 与 WS2 各接一台 10 风量集尘机，互不共用。\n")
+    t = now[0]
+    show("登记管网", call(base, "POST", "/network", split_network())[1])
+    code, r = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-FUT", "team_id": "A", "demand": 10,
+                    "workstations": ["WS1"], "start": t + 100, "end": t + 200})
+    print("班组预约 WS1 @ [t+100, t+200) → HTTP %d" % code)
+    show("受理结果", {k: r.get(k) for k in
+                     ("reservation_id", "status", "workstations", "start", "end")})
+
+    print("\n值班员想开一笔没有预定结束时间的临时工单到 WS1：")
+    print("它会一直覆盖所有未来时段（关停前都算），必然撞上未来预约。")
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS1", "workstation": "WS1", "demand": 5,
+                    "team_id": "B"})
+    print("开工 T-WS1 → HTTP %d" % code)
+    show("拒绝原因", {"error": r.get("error")})
+
+    print("\n同一时段另一台独立集尘机上的 WS2 不受影响：")
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS2", "workstation": "WS2", "demand": 10,
+                    "team_id": "B"})
+    print("开工 T-WS2 → HTTP %d" % code)
+    call(base, "POST", "/orders/T-WS2/close")
+
+    print("\n取消这笔未来预约后，WS1 立刻可用：")
+    code, r = call(base, "POST", "/reservations/R-FUT/cancel")
+    print("取消 R-FUT → HTTP %d" % code)
+    show("预约状态", r.get("status"))
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS1b", "workstation": "WS1", "demand": 5,
+                    "team_id": "B"})
+    print("开工 T-WS1b → HTTP %d" % code)
+
+
+def scenario_reassignment_and_shared(base, now):
+    print()
+    print("=" * 76)
+    print("场景四：改派怎样腾出另一个工位；两笔预约如何共用工位")
+    print("=" * 76)
+    print("管网：WS1、WS2 各接一台独立集尘机，各 10 风量。\n")
+    t = now[0]
+    show("登记管网", call(base, "POST", "/network", split_network())[1])
+    code, r = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-ANY", "team_id": "A", "demand": 10,
+                    "workstations": ["WS1", "WS2"], "start": t, "end": t + 30})
+    print("预约 R-ANY 允许 WS1 或 WS2，需求 10 → HTTP %d" % code)
+    show("受理时的工位分配（选 WS1，腾出 WS2）", r.get("chosen_assignment"))
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS2", "workstation": "WS2", "demand": 10,
+                    "team_id": "B"})
+    print("临时工单 T-WS2 占另一台独立集尘机 → HTTP %d（改派后可行）" % code)
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS1", "workstation": "WS1", "demand": 1,
+                    "team_id": "B"})
+    print("再往 WS1 加 1 → HTTP %d（两台集尘机都已满）" % code)
+    call(base, "POST", "/orders/T-WS2/close")
+
+    print("\n对照：若预约只留 WS1，就失去改派余地，WS1 上的临时工单会被拒：")
+    code, _ = call(base, "POST", "/reservations/R-ANY/cancel")
+    show("取消 R-ANY", {"status": _["status"]})
+    code, r = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-ONLY1", "team_id": "A", "demand": 10,
+                    "workstations": ["WS1"], "start": t, "end": t + 30})
+    print("预约只允许 WS1 → HTTP %d" % code)
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS1b", "workstation": "WS1", "demand": 1,
+                    "team_id": "B"})
+    print("开工 WS1 → HTTP %d" % code)
+    show("拒绝原因", {"error": r.get("error")})
+    code, r = call(base, "POST", "/orders",
+                   {"order_id": "T-WS2b", "workstation": "WS2", "demand": 10,
+                    "team_id": "B"})
+    print("开工 WS2（另一台独立集尘机）→ HTTP %d" % code)
+    call(base, "POST", "/orders/T-WS2b/close")
+    call(base, "POST", "/reservations/R-ONLY1/cancel")
+
+    print("\n共用工位：换成一台 10 风量集尘机接两个工位，同一时段两笔预约可共用。")
+    show("登记管网", call(base, "POST", "/network", twin_network())[1])
+    code, _ = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-A", "team_id": "A", "demand": 6,
+                    "workstations": ["WS1"], "start": t, "end": t + 30})
+    print("预约 A（WS1，6 风量）→ HTTP %d" % code)
+    code, _ = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-B", "team_id": "B", "demand": 4,
+                    "workstations": ["WS1"], "start": t, "end": t + 30})
+    print("预约 B（同一工位，4 风量）→ HTTP %d（6+4 正好 10，共用可行）" % code)
+    code, _ = call(base, "POST", "/reservations",
+                   {"reservation_id": "R-C", "team_id": "C", "demand": 1,
+                    "workstations": ["WS1"], "start": t, "end": t + 30})
+    print("预约 C（再多 1）→ HTTP %d（超载）" % code)
+    # 收尾：取消仍有效的预约，越过它们的期末，交给下一个场景
+    for rid in ("R-A", "R-B"):
+        call(base, "POST", "/reservations/%s/cancel" % rid)
+    now[0] = max(now[0], t + 40)
+
+
 def scenario_fee_transfer(base, now):
     print()
     print("=" * 76)
-    print("场景三：抄表员补录历史读数，两个班组之间的电费在下一期转移")
+    print("场景五：抄表员补录历史读数，两个班组之间的电费在下一期转移")
     print("=" * 76)
     print("开账：初始读数 0、单价 10 分/格。班组 A（2 风量）先用 30 秒，")
     print("班组 B（3 风量）接着用 30 秒；期末抄表 10 格，电费 100 分。\n")
@@ -138,7 +242,7 @@ def scenario_fee_transfer(base, now):
 def scenario_second_correction(base, now, t1, t2):
     print()
     print("=" * 76)
-    print("场景四：出过一次差额后再更正共享边界读数，下一期如何结清")
+    print("场景六：出过一次差额后再更正共享边界读数，下一期如何结清")
     print("=" * 76)
     print("把第一、二期共享的边界读数（%d 时刻）从 10 改正为 11：" % t1)
     show("改正", call(base, "POST", "/billing/readings",
@@ -178,6 +282,11 @@ def main():
             scenario_reject(server.base)
             call(server.base, "POST", "/reset")
             scenario_pending(server.base)
+            call(server.base, "POST", "/reset")
+            scenario_future_reservation(server.base, now)
+            call(server.base, "POST", "/reset")
+            now[0] += 500   # 让场景四的预约时间落在「未来」
+            scenario_reassignment_and_shared(server.base, now)
             call(server.base, "POST", "/reset")
             t1, t2 = scenario_fee_transfer(server.base, now)
             scenario_second_correction(server.base, now, t1, t2)

@@ -22,8 +22,13 @@ API_DOC = {
         "POST /network                        登记固定管网（风门/节点/有向管段/工位/集尘机）",
         "GET  /network                        查看已登记管网",
         "POST /reset                           清空全部状态（已开账时拒绝）",
-        "GET  /state                          总览：已确认位置/未决指令/开工工单/回执历史",
-        "POST /feasibility                    试算某组风门位置下当前工单是否可供风 {positions}",
+        "GET  /state                          总览：已确认位置/未决指令/开工工单/预约/回执历史",
+        "POST /feasibility                    试算某组风门位置下当前工单与预约是否可供风 {positions}",
+        "POST /reservations                   预约受理 {reservation_id, team_id, demand, workstations, start, end}",
+        "GET  /reservations                   全部预约、已锁定工位与实际工单状态",
+        "GET  /reservations/{id}              单笔预约状态",
+        "POST /reservations/{id}/checkin      到场开工 {request_id, workstation, order_id}",
+        "POST /reservations/{id}/cancel       取消预约（须无在用预约工单）",
         "POST /orders                         开工申请 {order_id, workstation, demand[, team_id]}（开账后须带班组编号）",
         "POST /orders/{id}/close              关停工单并释放风量（或 DELETE /orders/{id}）",
         "POST /sessions                       申请换位 {target: {风门: 0|1, ...}}（完整目标）",
@@ -59,6 +64,22 @@ def route(store, method, path, body):
         return 200, store.state_view()
     if method == "POST" and parts == ["feasibility"]:
         return 200, store.check_feasibility(body.get("positions"))
+    if method == "POST" and parts == ["reservations"]:
+        return 201, store.create_reservation(
+            body.get("reservation_id"), body.get("team_id"), body.get("demand"),
+            body.get("workstations"), body.get("start"), body.get("end"))
+    if method == "GET" and parts == ["reservations"]:
+        return 200, store.reservations_view()
+    if len(parts) == 2 and parts[0] == "reservations" and method == "GET":
+        return 200, store.reservation_view(parts[1])
+    if len(parts) == 3 and parts[0] == "reservations" \
+            and parts[2] == "checkin" and method == "POST":
+        return 201, store.check_in_reservation(
+            parts[1], body.get("request_id"), body.get("workstation"),
+            body.get("order_id"))
+    if len(parts) == 3 and parts[0] == "reservations" \
+            and parts[2] == "cancel" and method == "POST":
+        return 200, store.cancel_reservation(parts[1])
     if method == "POST" and parts == ["orders"]:
         return 201, store.add_order(body.get("order_id"),
                                     body.get("workstation"),
@@ -129,8 +150,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             body = self._read_body() if method in ("POST", "PUT", "PATCH") else None
             with self.server.store.lock:  # 串行化：任何并发都对应一个完整先后顺序
+                self.server.store.sweep()  # 先结算已到期末的预约，再处理本次请求
                 code, obj = route(self.server.store, method,
                                   urlparse(self.path).path, body)
+                self.server.store.sweep()  # 迟到的请求先结算已到期末的预约
             self._send_json(code, obj)
         except ApiError as e:
             payload = {"error": e.message}
