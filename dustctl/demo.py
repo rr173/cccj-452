@@ -9,7 +9,8 @@
 场景三：未来预约为何会拒绝一笔没有预定结束时间的临时工单；
 场景四：改派怎样腾出另一个工位、共用工位如何同时兑现；
 场景五：历史读数补录后，两个班组之间的电费如何转移；
-场景六：出过一次差额后再更正，下一期如何结清。
+场景六：出过一次差额后再更正，下一期如何结清；
+场景七：集尘机临时降容——登记故障、留用与暂停、报验复工、账单权重。
 """
 
 import json
@@ -17,7 +18,8 @@ import os
 import tempfile
 
 from client import RunningServer, call
-from samples import flip_network, split_network, twin_network, xor_network
+from samples import (derate_network, flip_network, split_network, twin_network,
+                     xor_network)
 
 
 def show(title, obj):
@@ -272,6 +274,81 @@ def scenario_second_correction(base, now, t1, t2):
     show("  结清后第二期公用账户仍待补退", v2["outstanding"]["common"])
 
 
+def scenario_fault_derate(base, now):
+    print()
+    print("=" * 76)
+    print("场景七：集尘机临时降容——登记故障、留用与暂停、报验复工、账单权重")
+    print("=" * 76)
+    print("管网：WS1 始终走 VAC1；D1=0 时 WS2 走 VAC2，D1=1 时 WS2 也汇入 VAC1。")
+    print("两台集尘机各 10 风量。换位指令已领取、回执未归时，VAC1 降容到 6。\n")
+    t0 = now[0]
+    show("登记管网", call(base, "POST", "/network", derate_network())[1])
+    show("开账", call(base, "POST", "/billing/open",
+                      {"initial_reading": 0, "price": 10})[1])
+    show("开工 J1（班组A，WS1，6 风量）",
+         call(base, "POST", "/orders",
+              {"order_id": "J1", "workstation": "WS1", "demand": 6,
+               "team_id": "A"})[1]["order"])
+    now[0] += 10
+    show("开工 J2（班组B，WS2，4 风量）",
+         call(base, "POST", "/orders",
+              {"order_id": "J2", "workstation": "WS2", "demand": 4,
+               "team_id": "B"})[1]["order"])
+    _, sess = call(base, "POST", "/sessions", {"target": {"D1": 1, "D2": 0}})
+    show("换位步序", sess["instructions"])
+    _, r = call(base, "POST", "/sessions/current/fetch")
+    instr = r["instruction"]
+    print("现场已领取指令 %s（把 D1 拨到 1），但回执未归。" % instr["id"])
+
+    now[0] += 10
+    print("\nVAC1 临时降容到 6：值班员用故障号 F1 登记各机可用容量。")
+    code, r = call(base, "POST", "/faults",
+                   {"fault_id": "F1", "capacities": {"VAC1": 6, "VAC2": 10},
+                    "request_id": "Q1"})
+    print("登记故障 → HTTP %d" % code)
+    show("  被终止的换位", r["terminated_session"])
+    show("  尚待确认的位置", r["positions_pending"])
+    show("  继续作业", [o["order_id"] for o in r["continuing_orders"]])
+    show("  暂停待恢复", [o["order_id"] for o in r["suspended_orders"]])
+    print("J1 在「已拨/未拨」两种位置下都能取得 6 风量 → 继续；")
+    print("J2 在 D1=1 时要与 J1 合流（6+4>6）→ 暂停。原计划的指令不能再领取：")
+    code, _ = call(base, "POST", "/sessions/current/fetch")
+    print("  再领取 → HTTP %d" % code)
+    code, _ = call(base, "POST", "/sessions/current/reports",
+                   {"instruction_id": instr["id"], "result": "flipped"})
+    print("  旧未决指令的回报 → HTTP %d（不得替代报验）" % code)
+
+    now[0] += 30
+    print("\n现场停止执行该指令并报验：实际没有拨动，仍是 D1=0。")
+    code, r = call(base, "POST", "/faults/current/verify",
+                   {"fault_id": "F1", "positions": {"D1": 0, "D2": 0},
+                    "request_id": "Q2"})
+    print("报验 → HTTP %d" % code)
+    show("  确认位置", r["confirmed_position"])
+    show("  继续作业", [o["order_id"] for o in r["continuing_orders"]])
+    print("确认 D1=0 后 J2 回到 VAC2，立即按原编号、班组、工位复工。")
+
+    print("\n值班员报告容量全部恢复，解除故障、恢复正常受理：")
+    show("  恢复额定容量",
+         call(base, "POST", "/faults/current/capacities",
+              {"fault_id": "F1", "capacities": {"VAC1": 10, "VAC2": 10},
+               "request_id": "Q3"})[1]["capacities"])
+    code, r = call(base, "POST", "/faults/current/resolve",
+                   {"fault_id": "F1", "request_id": "Q4"})
+    print("  解除 → HTTP %d" % code)
+    show("  确认位置", r["confirmed_position"])
+
+    now[0] += 10
+    call(base, "POST", "/orders/J1/close")
+    call(base, "POST", "/orders/J2/close")
+    call(base, "POST", "/billing/readings", {"time": now[0], "value": 12})
+    _, bill = call(base, "POST", "/billing/close", {"end": now[0]})
+    print("\n关账：J2 暂停的 30 秒不计入权重——")
+    print("  J1：6 风量 × 60 秒 = 360；J2：4 风量 × (10+10) 秒 = 80")
+    show("  各段权重", bill["segments"][0]["weights"])
+    show("  班组分摊", bill["team_shares"])
+
+
 def main():
     with tempfile.TemporaryDirectory() as d:
         now = [1_000_000]  # 演示用假时钟（整数秒），结算场景靠它推进时间
@@ -290,6 +367,14 @@ def main():
             call(server.base, "POST", "/reset")
             t1, t2 = scenario_fee_transfer(server.base, now)
             scenario_second_correction(server.base, now, t1, t2)
+        finally:
+            server.stop()
+        # 场景七需要一套尚未开账的新服务（开账后 /reset 会被拒绝）
+        now[0] += 1000
+        server = RunningServer(os.path.join(d, "demo-state-fault.json"),
+                               now_fn=lambda: now[0])
+        try:
+            scenario_fault_derate(server.base, now)
         finally:
             server.stop()
 

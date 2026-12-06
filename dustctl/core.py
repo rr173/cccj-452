@@ -14,6 +14,11 @@
 - 指令状态机：顺序领取（未决时重复领取返回同一条）、回报（同一指令同一回报
   取回原结果，冲突或尚未领取的回报拒绝）、「未拨动」即中止并保留最后确认
   位置、无未决指令时可终止。
+- 故障处置：登记各台集尘机的可用容量（至少一台低于额定）即终止进行中的换位；
+  有已领未回指令时按已拨/未拨两种位置都能供风来留用工单，报验确认其一；
+  按「预约工单优先、首次开工时间、工单号」顺序贪心留用，未选中的暂停、
+  重新选中的按原编号/班组/工位复工；暂停时段不计入电费权重；确认位置并
+  恢复全部额定容量且原保障成立后才解除。
 - 持久化：每次状态变更后把完整状态原子写入 JSON 文件，服务重启后原流程继续。
 """
 
@@ -123,6 +128,9 @@ class Store:
         self.reservations = {}     # 预约号 -> 预约（见 create_reservation）
         self.res_responses = {}    # 预约号 -> 首次受理应答（幂等重放）
         self.checkins = {}         # 到场请求号 -> {fingerprint, response}
+        self.fault = None          # 处置中的故障（见 register_fault）
+        self.fault_requests = {}   # 故障请求号 -> {fingerprint, response}（幂等重放）
+        self.faults_archive = []   # 已解除的故障（含解除时刻与复工清单）
         self._feas_cache = {}      # (位置, 负载) -> 可行性（派生，不落盘）
         if path and os.path.exists(path):
             self._load()
@@ -142,6 +150,9 @@ class Store:
             "reservations": self.reservations,
             "res_responses": self.res_responses,
             "checkins": self.checkins,
+            "fault": self.fault,
+            "fault_requests": self.fault_requests,
+            "faults_archive": self.faults_archive,
         }
 
     def _save(self):
@@ -174,6 +185,9 @@ class Store:
         self.reservations = data.get("reservations", {})
         self.res_responses = data.get("res_responses", {})
         self.checkins = data.get("checkins", {})
+        self.fault = data.get("fault")  # 旧状态文件没有故障字段，照常使用
+        self.fault_requests = data.get("fault_requests", {})
+        self.faults_archive = data.get("faults_archive", [])
         if self.network:
             self._node_index = self._build_node_index(self.network)
 
@@ -185,6 +199,7 @@ class Store:
         _require(self.billing is None, 409, "已开账：重置会清除结算记录，被拒绝")
         _require(not self._reservations_active(self._now()), 409,
                  "仍有有效预约：重置不能抹掉预约或到场回执，被拒绝")
+        _require(self.fault is None, 409, "故障处置期间不允许重置")
         self.network = None
         self._node_index = {}
         self.positions = {}
@@ -196,6 +211,9 @@ class Store:
         self.reservations = {}
         self.res_responses = {}
         self.checkins = {}
+        self.fault = None
+        self.fault_requests = {}
+        self.faults_archive = []
         self._save()
 
     # ---------------- 管网登记 ----------------
@@ -215,6 +233,7 @@ class Store:
     def register_network(self, spec):
         self.sweep()
         _require(isinstance(spec, dict), 400, "管网登记内容必须是 JSON 对象")
+        _require(self.fault is None, 409, "故障处置期间不允许重登管网")
         _require(not self.orders, 409, "仍有开工工单，不能重新登记管网（可先 /reset）")
         if self.session and self.session["status"] == "active":
             raise ApiError(409, "换位进行中，不能重新登记管网（可先终止或 /reset）")
@@ -297,8 +316,11 @@ class Store:
 
     # ---------------- 供风可行性 ----------------
 
-    def _feasible(self, positions, orders):
-        """positions: {风门: 0|1}；orders: [{workstation, demand}]。"""
+    def _feasible(self, positions, orders, capacities=None):
+        """positions: {风门: 0|1}；orders: [{workstation, demand}]。
+
+        capacities: 可选的 {集尘机名: 可用容量}（故障降容时用），缺省按额定容量。
+        """
         net = self.network
         demand_by_node = {}
         total = 0
@@ -319,8 +341,9 @@ class Store:
             if gate is not None and positions.get(gate["damper"]) != gate["position"]:
                 continue  # 该管段在当前风门位置下不连通
             din.add_edge(idx[seg["from"]], idx[seg["to"]], seg["capacity"])
-        for c in net["collectors"].values():
-            din.add_edge(idx[c["node"]], sink, c["capacity"])
+        for cname, c in net["collectors"].items():
+            cap = c["capacity"] if capacities is None else capacities[cname]
+            din.add_edge(idx[c["node"]], sink, cap)
         return din.max_flow(src, sink) == total
 
     def _remaining_states(self):
@@ -368,6 +391,10 @@ class Store:
                 r["ended_at"] = r["end"]
                 changed = True
         if changed:
+            if self.fault is not None:
+                # 预约到期也是留用规则的落实时机：到期的预约工单已关单，
+                # 释放的风量可能让暂停的工单在此刻复工（以实际办理秒生效）。
+                self._reselect_orders(now)
             self._save()
 
     @staticmethod
@@ -500,6 +527,7 @@ class Store:
             out["duplicate"] = True
             return out
 
+        _require(self.fault is None, 409, "故障处置期间暂停受理新预约")
         _require(isinstance(team_id, str) and team_id, 400,
                  "班组编号 team_id 必须是非空字符串")
         _require(_is_int(demand) and demand > 0, 400, "所需风量 demand 必须是正整数")
@@ -601,6 +629,7 @@ class Store:
             out["duplicate"] = True
             return out
 
+        _require(self.fault is None, 409, "故障处置期间暂停受理到场开工")
         now = self._now()
         _require(r["status"] in ("reserved", "checked_in"), 409,
                  "预约已结束或已取消，不能到场开工", reservation_status=r["status"])
@@ -632,6 +661,7 @@ class Store:
             "order_id": order_id, "workstation": workstation,
             "demand": r["demand"], "team_id": r["team_id"],
             "opened_at": now, "reservation_id": reservation_id,
+            "suspended_at": None, "pauses": [],
         }
         self.orders[order_id] = order
         r["status"] = "checked_in"
@@ -676,6 +706,7 @@ class Store:
     def add_order(self, order_id, workstation, demand, team_id=None):
         self.sweep()
         _require(self.network is not None, 409, "尚未登记管网")
+        _require(self.fault is None, 409, "故障处置期间暂停受理临时开工")
         _require(isinstance(order_id, str) and order_id, 400,
                  "需要唯一工单号 order_id（非空字符串）")
         _require(order_id not in self.orders, 409, "工单号已存在: %s" % order_id)
@@ -707,7 +738,8 @@ class Store:
                      "供风不可行：在某些仍可能经过的风门位置组合下无法同时保障新旧工单",
                      infeasible_states=bad, checked_states=states)
         order = {"order_id": order_id, "workstation": workstation, "demand": demand,
-                 "team_id": team_id, "opened_at": self._now()}
+                 "team_id": team_id, "opened_at": self._now(),
+                 "suspended_at": None, "pauses": []}
         self.orders[order_id] = order
         self._save()
         return {"order": order, "verified_states": states}
@@ -730,6 +762,10 @@ class Store:
             r = self.reservations.get(rid)
             if r is not None and r["active_order"] == order_id:
                 r["active_order"] = None  # 余下预约仍有效，可在原工位再次开工
+        if self.fault is not None:
+            # 关单也是留用规则的落实时机：释放的风量可能让暂停工单复工；
+            # 被手动关停的暂停工单就此移出候选，不得再恢复。
+            self._reselect_orders(self._now())
         self._save()
         return {"closed": order_id, "released": order}
 
@@ -873,6 +909,7 @@ class Store:
     def create_session(self, target):
         self.sweep()
         _require(self.network is not None, 409, "尚未登记管网")
+        _require(self.fault is None, 409, "故障处置期间暂停受理新换位")
         if self.session and self.session["status"] == "active":
             raise ApiError(409, "已有进行中的换位，同一时间只办理一套；请先等待其结束或终止它",
                            session=self._session_view(self.session))
@@ -999,6 +1036,304 @@ class Store:
         return {"terminated": True, "session_id": s["id"],
                 "confirmed_positions": dict(self.positions)}
 
+    # ---------------- 故障处置：降容登记 / 留用选择 / 报验 / 解除 ----------------
+
+    @staticmethod
+    def _selection_priority(order):
+        """留用优先级：预约工单优先；同类按首次开工时间从早到晚；同时间按工单号字典序。"""
+        return (0 if order.get("reservation_id") else 1,
+                order.get("opened_at") or 0,
+                order["order_id"])
+
+    def _reselect_orders(self, now):
+        """按当前可用容量与可能位置重选继续作业的工单（故障处置的核心规则）。
+
+        从未关单的工单中按优先顺序逐笔考察：仅当它与已选工单能在每个可能位置
+        同时取得各自所需风量时才选入，跳过不合格者继续考察。未选中的暂停
+        （仍占用工单号与预约在用名额），重新选中的按原编号、班组、工位复工。
+        暂停与复工以 now（服务实际办理的整数秒）生效；停机期间不追补。
+        """
+        f = self.fault
+        if f is None:
+            return
+        positions = f["positions_pending"]
+        caps = f["capacities"]
+        chosen, trial = set(), []
+        for o in sorted(self.orders.values(), key=self._selection_priority):
+            cand = trial + [{"workstation": o["workstation"], "demand": o["demand"]}]
+            if all(self._feasible(pos, cand, caps) for pos in positions):
+                trial = cand
+                chosen.add(o["order_id"])
+        for o in self.orders.values():
+            if o["order_id"] in chosen:
+                if o.get("suspended_at") is not None:
+                    o.setdefault("pauses", []).append([o["suspended_at"], now])
+                    o["suspended_at"] = None   # 复工：原编号、班组、工位不变
+            else:
+                if o.get("suspended_at") is None:
+                    o.setdefault("pauses", [])
+                    o["suspended_at"] = now    # 暂停：工单号与预约名额仍被占用
+
+    def _fault_request_replay(self, request_id, fingerprint):
+        """故障请求号幂等：同号同内容取回首次结果（不影响后来状态）；异内容拒绝。"""
+        _require(isinstance(request_id, str) and request_id, 400,
+                 "故障处置请求需要 request_id（非空字符串）")
+        prev = self.fault_requests.get(request_id)
+        if prev is None:
+            return None
+        _require(prev["fingerprint"] == fingerprint, 409,
+                 "请求号已有不同内容的受理记录", recorded=prev["fingerprint"])
+        out = copy.deepcopy(prev["response"])
+        out["duplicate"] = True
+        return out
+
+    def _fault_request_store(self, request_id, fingerprint, response):
+        self.fault_requests[request_id] = {
+            "fingerprint": fingerprint, "response": copy.deepcopy(response)}
+
+    def _validate_capacities(self, capacities, require_derate):
+        """校验 {集尘机名: 可用容量}：恰好覆盖每台集尘机、0..额定的整数。"""
+        rated = {name: c["capacity"]
+                 for name, c in self.network["collectors"].items()}
+        _require(isinstance(capacities, dict), 400,
+                 "capacities 必须是 {集尘机名: 可用容量}")
+        unknown = sorted(set(capacities) - set(rated))
+        missing = sorted(set(rated) - set(capacities))
+        _require(not unknown and not missing, 400,
+                 "必须恰好给出每台已登记集尘机的可用容量",
+                 unknown=unknown, missing=missing)
+        for name, cap in capacities.items():
+            _require(_is_int(cap) and 0 <= cap <= rated[name], 400,
+                     "集尘机 %s 的可用容量必须是 0..%d 的整数" % (name, rated[name]))
+        if require_derate:
+            _require(any(capacities[n] < rated[n] for n in rated), 400,
+                     "至少一台集尘机的可用容量低于额定容量才构成故障")
+        return {n: capacities[n] for n in sorted(rated)}
+
+    def register_fault(self, fault_id, capacities, request_id):
+        """登记故障：各台集尘机的可用容量（至少一台低于额定）。同一时间只处置一起。
+
+        登记使正在进行的换位终止、禁止再领取原计划指令。若当时有一条已领未回的
+        指令，值班员须先在现场停止执行它，再经报验确认实际位置；报验前按该指令
+        已拨/未拨两种位置都能供风来决定留用工单。没有未决指令时沿用原确认位置。
+        """
+        self.sweep()
+        _require(self.network is not None, 409, "尚未登记管网")
+        _require(isinstance(fault_id, str) and fault_id, 400,
+                 "需要故障号 fault_id（非空字符串）")
+        fingerprint = {"op": "register", "fault_id": fault_id,
+                       "capacities": capacities}
+        replay = self._fault_request_replay(request_id, fingerprint)
+        if replay is not None:
+            return replay
+        if self.fault is not None:
+            raise ApiError(409, "已有处置中的故障，同一时间只处置一起",
+                           current_fault=self.fault["fault_id"])
+        _require(all(g["fault_id"] != fault_id for g in self.faults_archive), 409,
+                 "故障号已使用过：每起故障须用独立故障号", fault_id=fault_id)
+        caps = self._validate_capacities(capacities, require_derate=True)
+        rated = {n: c["capacity"]
+                 for n, c in sorted(self.network["collectors"].items())}
+
+        now = self._now()
+        terminated, pending_positions = None, None
+        s = self.session
+        if s is not None and s["status"] == "active":
+            s["status"] = "terminated"     # 禁止再领取原计划的指令
+            s["terminated_by"] = "fault"
+            terminated = s["id"]
+            if s["pending"]:
+                # 已领未回的指令：已拨（states[cursor+1]）与未拨（states[cursor]）
+                # 两种位置都尚待确认，报验只能确认其中之一。
+                pending_positions = [dict(s["states"][s["cursor"]]),
+                                     dict(s["states"][s["cursor"] + 1])]
+        if pending_positions is None:
+            confirmed = dict(self.positions)   # 没有未决指令：沿用原确认位置
+            positions_pending = [dict(confirmed)]
+            needs_verification = False
+        else:
+            confirmed = None
+            positions_pending = pending_positions
+            needs_verification = True
+
+        self.fault = {
+            "fault_id": fault_id,
+            "registered_at": now,
+            "capacities": caps,
+            "rated": rated,
+            "positions_pending": positions_pending,  # 尚待确认的位置（报验后收敛为一）
+            "confirmed_position": confirmed,
+            "needs_verification": needs_verification,
+            "terminated_session": terminated,
+            "events": [{"time": now, "event": "registered",
+                        "capacities": dict(caps)}],
+        }
+        self._reselect_orders(now)
+        response = self._fault_view(self.fault)
+        response["accepted"] = True
+        self._fault_request_store(request_id, fingerprint, response)
+        self._save()
+        return response
+
+    def update_fault_capacities(self, fault_id, capacities, request_id):
+        """用同一故障号报告新的可用容量；每次变更都重选留用/暂停工单。"""
+        self.sweep()
+        _require(self.network is not None, 409, "尚未登记管网")
+        _require(isinstance(fault_id, str) and fault_id, 400,
+                 "需要故障号 fault_id（非空字符串）")
+        fingerprint = {"op": "capacities", "fault_id": fault_id,
+                       "capacities": capacities}
+        replay = self._fault_request_replay(request_id, fingerprint)
+        if replay is not None:
+            return replay
+        f = self.fault
+        _require(f is not None, 404, "当前没有处置中的故障")
+        _require(fault_id == f["fault_id"], 409, "故障号与当前处置不符",
+                 current_fault=f["fault_id"])
+        caps = self._validate_capacities(capacities, require_derate=False)
+        now = self._now()
+        f["capacities"] = caps
+        f["events"].append({"time": now, "event": "capacities",
+                            "capacities": dict(caps)})
+        self._reselect_orders(now)
+        response = self._fault_view(f)
+        response["updated"] = True
+        self._fault_request_store(request_id, fingerprint, response)
+        self._save()
+        return response
+
+    def verify_fault_position(self, fault_id, positions, request_id):
+        """报验：现场确认实际风门位置，只能确认未决指令已拨/未拨两种位置之一。"""
+        self.sweep()
+        _require(self.network is not None, 409, "尚未登记管网")
+        _require(isinstance(fault_id, str) and fault_id, 400,
+                 "需要故障号 fault_id（非空字符串）")
+        fingerprint = {"op": "verify", "fault_id": fault_id, "positions": positions}
+        replay = self._fault_request_replay(request_id, fingerprint)
+        if replay is not None:
+            return replay
+        f = self.fault
+        _require(f is not None, 404, "当前没有处置中的故障")
+        _require(fault_id == f["fault_id"], 409, "故障号与当前处置不符",
+                 current_fault=f["fault_id"])
+        _require(f["needs_verification"] and f["confirmed_position"] is None, 409,
+                 "本次故障无需报验或位置已确认",
+                 confirmed_position=f["confirmed_position"])
+        dampers = self.network["dampers"]
+        _require(isinstance(positions, dict) and set(positions) == set(dampers)
+                 and all(v in (0, 1) for v in positions.values()), 400,
+                 "positions 必须恰好给出全部风门的 0/1 位置")
+        positions = {d: positions[d] for d in sorted(dampers)}
+        _require(any(positions == p for p in f["positions_pending"]), 409,
+                 "报验只能确认未决指令已拨/未拨两种位置之一",
+                 positions_pending=f["positions_pending"])
+        now = self._now()
+        f["confirmed_position"] = positions
+        f["positions_pending"] = [dict(positions)]
+        f["events"].append({"time": now, "event": "verified",
+                            "positions": dict(positions)})
+        self._reselect_orders(now)
+        response = self._fault_view(f)
+        response["verified"] = True
+        self._fault_request_store(request_id, fingerprint, response)
+        self._save()
+        return response
+
+    def resolve_fault(self, fault_id, request_id):
+        """解除故障：须已确认风门位置、全部容量恢复额定，且现有工单与剩余预约
+        都能按原规则得到保障。解除后暂停工单全部复工、恢复正常受理。"""
+        self.sweep()
+        _require(self.network is not None, 409, "尚未登记管网")
+        _require(isinstance(fault_id, str) and fault_id, 400,
+                 "需要故障号 fault_id（非空字符串）")
+        fingerprint = {"op": "resolve", "fault_id": fault_id}
+        replay = self._fault_request_replay(request_id, fingerprint)
+        if replay is not None:
+            return replay
+        f = self.fault
+        _require(f is not None, 404, "当前没有处置中的故障")
+        _require(fault_id == f["fault_id"], 409, "故障号与当前处置不符",
+                 current_fault=f["fault_id"])
+        _require(f["confirmed_position"] is not None, 409,
+                 "尚待确认风门位置：请先报验实际位置",
+                 positions_pending=f["positions_pending"])
+        deficit = {n: f["rated"][n] - f["capacities"][n] for n in f["rated"]
+                   if f["capacities"][n] < f["rated"][n]}
+        _require(not deficit, 409, "尚未恢复全部额定容量", deficit=deficit)
+        now = self._now()
+        states = [f["confirmed_position"]]
+        ok, assignment = self._commitments_ok(
+            states, self._reservations_active(now), self._temp_orders(), now)
+        _require(ok, 409,
+                 "按原规则无法保障现有工单与剩余预约，暂不能解除故障",
+                 checked_states=states)
+        resumed = []
+        for o in self.orders.values():
+            if o.get("suspended_at") is not None:
+                o.setdefault("pauses", []).append([o["suspended_at"], now])
+                o["suspended_at"] = None
+                resumed.append(o["order_id"])
+        self.positions = dict(f["confirmed_position"])
+        f["events"].append({"time": now, "event": "resolved"})
+        record = dict(f)
+        record["resolved_at"] = now
+        record["resumed_orders"] = sorted(resumed)
+        self.faults_archive.append(record)
+        self.fault = None
+        response = {
+            "resolved": True,
+            "fault_id": fault_id,
+            "resolved_at": now,
+            "confirmed_position": dict(self.positions),
+            "resumed_orders": sorted(resumed),
+            "continuing_orders": [dict(o) for o in self.orders.values()],
+            "chosen_assignment": dict(assignment),
+        }
+        self._fault_request_store(request_id, fingerprint, response)
+        self._save()
+        return response
+
+    def _fault_view(self, f):
+        """故障查询：状态、可用容量、尚待确认的位置、继续作业与暂停待恢复的工单。"""
+        continuing, suspended = [], []
+        for o in sorted(self.orders.values(), key=lambda x: x["order_id"]):
+            if o.get("suspended_at") is not None:
+                suspended.append(dict(o))
+            else:
+                continuing.append(dict(o))
+        return {
+            "fault_id": f["fault_id"],
+            "status": "active",
+            "registered_at": f["registered_at"],
+            "capacities": dict(f["capacities"]),
+            "rated_capacities": dict(f["rated"]),
+            "positions_pending": [dict(p) for p in f["positions_pending"]],
+            "confirmed_position": (dict(f["confirmed_position"])
+                                   if f["confirmed_position"] else None),
+            "needs_verification": bool(f["needs_verification"]
+                                       and f["confirmed_position"] is None),
+            "terminated_session": f["terminated_session"],
+            "continuing_orders": continuing,
+            "suspended_orders": suspended,
+        }
+
+    def fault_view(self):
+        _require(self.fault is not None, 404, "当前没有处置中的故障")
+        return self._fault_view(self.fault)
+
+    def faults_view(self):
+        return {
+            "current": self._fault_view(self.fault) if self.fault else None,
+            "archive": [
+                {"fault_id": g["fault_id"], "registered_at": g["registered_at"],
+                 "resolved_at": g["resolved_at"],
+                 "confirmed_position": g["confirmed_position"],
+                 "resumed_orders": g["resumed_orders"],
+                 "events": g["events"]}
+                for g in self.faults_archive
+            ],
+        }
+
     # ---------------- 电费结算：开账 / 抄表 / 分摊 / 关账 ----------------
 
     def _require_billing(self):
@@ -1089,6 +1424,26 @@ class Store:
                 end = cap if end is None else min(end, cap)
         return default if end is None else min(end, default)
 
+    def _working_overlap(self, job, t0, t1):
+        """作业在 [t0, t1) 内真正作业的秒数：扣除故障处置期间的暂停区间。
+
+        暂停与复工按服务实际办理的整数秒生效；仍在暂停中的工单，其暂停区间
+        计至本次计费终止。暂停期间不计入分摊权重。
+        """
+        end = self._effective_end(job, t1)
+        start = max(job["opened_at"], t0)
+        if end <= start:
+            return 0
+        busy = end - start
+        pauses = list(job.get("pauses") or [])
+        if job.get("suspended_at") is not None:
+            pauses.append([job["suspended_at"], end])
+        for ps, pe in pauses:
+            lo, hi = max(ps, start), min(pe, end)
+            if hi > lo:
+                busy -= hi - lo
+        return busy
+
     @staticmethod
     def _split_amount(amount, weights):
         """最大余数法把 amount（整数分）按权重摊给各班组。
@@ -1126,8 +1481,7 @@ class Store:
             amount = units * price
             weights = {}
             for o in jobs:
-                o_end = self._effective_end(o, t1)  # 在用工单计至段末；预约工单另受期末上限
-                overlap = o_end - max(o["opened_at"], t0)
+                overlap = self._working_overlap(o, t0, t1)  # 暂停时段不计入权重
                 if overlap > 0:
                     weights[o["team_id"]] = \
                         weights.get(o["team_id"], 0) + o["demand"] * overlap
@@ -1276,6 +1630,7 @@ class Store:
             "cursor": s["cursor"],
             "total": len(s["instructions"]),
             "pending": s["pending"],
+            "terminated_by": s.get("terminated_by"),
             "current_instruction": (
                 s["instructions"][s["cursor"]]
                 if s["status"] == "active" and s["cursor"] < len(s["instructions"])
@@ -1309,6 +1664,7 @@ class Store:
                  "target": s["target"], "history": s["history"]}
                 for s in self.archive
             ],
+            "fault": self._fault_view(self.fault) if self.fault else None,
             "billing": (
                 {"open": True, "opened_at": self.billing["opened_at"],
                  "price": self.billing["price"],

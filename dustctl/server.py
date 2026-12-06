@@ -36,6 +36,12 @@ API_DOC = {
         "POST /sessions/current/fetch         领取下一条风门指令（未决时重复领取返回同一条）",
         "POST /sessions/current/reports       回报 {instruction_id, result: flipped|not_flipped}",
         "POST /sessions/current/terminate     终止当前换位（须无未决指令）",
+        "POST /faults                         登记故障 {fault_id, capacities, request_id}（终止进行中换位）",
+        "GET  /faults                         当前故障与已解除故障档案",
+        "GET  /faults/current                 故障状态/可用容量/待确认位置/留用与暂停工单",
+        "POST /faults/current/capacities      报告新容量 {fault_id, capacities, request_id}",
+        "POST /faults/current/verify          报验实际风门位置 {fault_id, positions, request_id}",
+        "POST /faults/current/resolve         解除故障 {fault_id, request_id}（须已确认位置并恢复额定容量）",
         "POST /billing/open                   开账 {initial_reading, price}（须无开工工单）",
         "GET  /billing                        结算概览：读数、已关账期、当前期起点",
         "POST /billing/readings               抄表 {time, value}（同刻覆盖；累计值不许下降）",
@@ -100,6 +106,25 @@ def route(store, method, path, body):
                                              body.get("result"))
     if method == "POST" and parts == ["sessions", "current", "terminate"]:
         return 200, store.terminate_session()
+    if method == "POST" and parts == ["faults"]:
+        return 201, store.register_fault(body.get("fault_id"),
+                                         body.get("capacities"),
+                                         body.get("request_id"))
+    if method == "GET" and parts == ["faults"]:
+        return 200, store.faults_view()
+    if method == "GET" and parts == ["faults", "current"]:
+        return 200, store.fault_view()
+    if method == "POST" and parts == ["faults", "current", "capacities"]:
+        return 200, store.update_fault_capacities(body.get("fault_id"),
+                                                  body.get("capacities"),
+                                                  body.get("request_id"))
+    if method == "POST" and parts == ["faults", "current", "verify"]:
+        return 200, store.verify_fault_position(body.get("fault_id"),
+                                                body.get("positions"),
+                                                body.get("request_id"))
+    if method == "POST" and parts == ["faults", "current", "resolve"]:
+        return 200, store.resolve_fault(body.get("fault_id"),
+                                        body.get("request_id"))
     if method == "GET" and parts == ["billing"]:
         return 200, store.billing_view()
     if method == "POST" and parts == ["billing", "open"]:

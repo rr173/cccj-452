@@ -8,7 +8,10 @@
 - 指令领取/回报的幂等与冲突、未拨动中止、终止与重新申请；
 - 工单准入与释放、登记校验、并发串行化、重启续跑、临时拨动规划；
 - 电费结算：开账/抄表校验、最大余数分摊、公用账户、历史读数补录后的
-  班组间费用转移、二次更正在下一期结清、关账幂等、重启续账、旧状态文件兼容。
+  班组间费用转移、二次更正在下一期结清、关账幂等、重启续账、旧状态文件兼容；
+- 故障处置：降容登记终止换位、按两种可能位置留用/暂停工单、报验复工、
+  容量变更重选、预约到期与关单触发重选、请求号幂等、解除校验、
+  暂停时段不计入电费权重、重启后继续同一次处置。
 """
 
 import json
@@ -19,8 +22,8 @@ import unittest
 
 import core
 from client import RunningServer, call
-from samples import (chain_network, flip_network, split_network, twin_network,
-                     xor_network)
+from samples import (chain_network, derate_network, flip_network,
+                     split_network, twin_network, xor_network)
 
 
 class DustCtlHttpTest(unittest.TestCase):
@@ -1270,6 +1273,703 @@ class ReservationTest(unittest.TestCase):
         code, r = call(self.base, "POST", "/sessions", {"target": {"D1": 1}})
         self.assertEqual(code, 409)
         self.assertEqual(r.get("reason"), "no_shared_assignment")
+
+
+class FaultTest(unittest.TestCase):
+    """故障处置：降容登记、留用/暂停/复工、报验、解除与计费权重。
+
+    每个用例一套独立服务 + 可推进的假时钟（整数秒）。
+    """
+
+    T0 = 3_000_000
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state_file = os.path.join(self.tmp.name, "state.json")
+        self.now = [self.T0]
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+        code, _ = call(self.base, "POST", "/network", derate_network())
+        self.assertEqual(code, 201)
+
+    def tearDown(self):
+        self.server.stop()
+        self.tmp.cleanup()
+
+    # ---------- 辅助 ----------
+
+    def tick(self, seconds):
+        self.now[0] += seconds
+        return self.now[0]
+
+    def restart(self):
+        self.server.stop()
+        self.server = RunningServer(self.state_file, now_fn=lambda: self.now[0])
+        self.base = self.server.base
+
+    def order(self, order_id, team, demand, ws):
+        return call(self.base, "POST", "/orders",
+                    {"order_id": order_id, "workstation": ws,
+                     "demand": demand, "team_id": team})
+
+    def register_fault(self, fid, caps, req):
+        return call(self.base, "POST", "/faults",
+                    {"fault_id": fid, "capacities": caps, "request_id": req})
+
+    def update_caps(self, fid, caps, req):
+        return call(self.base, "POST", "/faults/current/capacities",
+                    {"fault_id": fid, "capacities": caps, "request_id": req})
+
+    def verify(self, fid, positions, req):
+        return call(self.base, "POST", "/faults/current/verify",
+                    {"fault_id": fid, "positions": positions, "request_id": req})
+
+    def resolve(self, fid, req):
+        return call(self.base, "POST", "/faults/current/resolve",
+                    {"fault_id": fid, "request_id": req})
+
+    def fault(self):
+        return call(self.base, "GET", "/faults/current")
+
+    # ---------- 主场景：指令未决时有继续有暂停，报验后复工，核对账单权重 ----------
+
+    def test_pending_instruction_selects_then_verify_resumes_and_billing(self):
+        t0 = self.T0
+        code, _ = call(self.base, "POST", "/billing/open",
+                       {"initial_reading": 0, "price": 10})
+        self.assertEqual(code, 201)
+        code, _ = self.order("J1", "A", 6, "WS1")     # J1 先开工
+        self.assertEqual(code, 201)
+        self.tick(10)
+        code, _ = self.order("J2", "B", 4, "WS2")     # J2 后开工
+        self.assertEqual(code, 201)
+
+        # 换位 D1→1，现场领取指令但回执未归
+        code, sess = call(self.base, "POST", "/sessions",
+                          {"target": {"D1": 1, "D2": 0}})
+        self.assertEqual(code, 201)
+        code, r = call(self.base, "POST", "/sessions/current/fetch")
+        self.assertEqual(code, 200)
+        instr = r["instruction"]
+
+        # VAC1 降容到 6：登记故障。换位被终止；J1 继续、J2 暂停。
+        self.tick(10)                                  # t0+20
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertTrue(r["needs_verification"])
+        self.assertEqual(r["terminated_session"], sess["id"])
+        self.assertEqual(r["positions_pending"],
+                         [{"D1": 0, "D2": 0}, {"D1": 1, "D2": 0}])
+        self.assertIsNone(r["confirmed_position"])
+        self.assertEqual(r["capacities"], {"VAC1": 6, "VAC2": 10})
+        self.assertEqual(r["rated_capacities"], {"VAC1": 10, "VAC2": 10})
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["J1"])
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J2"])
+        self.assertEqual(r["suspended_orders"][0]["suspended_at"], t0 + 20)
+
+        # 禁止再领取原计划的指令；旧未决指令的回报不得替代报验
+        code, _ = call(self.base, "POST", "/sessions/current/fetch")
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": instr["id"], "result": "flipped"})
+        self.assertEqual(code, 409)
+        code, f = self.fault()
+        self.assertEqual(code, 200)
+        self.assertTrue(f["needs_verification"])       # 处置状态未被改变
+
+        # 处置期间暂停受理：临时开工 / 新预约 / 到场 / 新换位 / 重置 / 重登管网
+        code, _ = self.order("J3", "C", 1, "WS1")
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "RX", "team_id": "C", "demand": 1,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 100})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/sessions",
+                       {"target": {"D1": 0, "D2": 0}})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/reset")
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/network", derate_network())
+        self.assertEqual(code, 409)
+
+        # 报验只能确认两种位置之一：{D1:0,D2:1} 不在其中
+        code, r = self.verify("F1", {"D1": 0, "D2": 1}, "Q9")
+        self.assertEqual(code, 409)
+        self.assertEqual(len(r["positions_pending"]), 2)
+
+        # 报验：实际未拨动，仍是 D1=0 → J2 回到 VAC2，立即复工
+        self.tick(30)                                  # t0+50
+        code, r = self.verify("F1", {"D1": 0, "D2": 0}, "Q2")
+        self.assertEqual(code, 200)
+        self.assertEqual(r["confirmed_position"], {"D1": 0, "D2": 0})
+        self.assertFalse(r["needs_verification"])
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["J1", "J2"])
+        self.assertEqual(r["suspended_orders"], [])
+        j2 = [o for o in r["continuing_orders"] if o["order_id"] == "J2"][0]
+        self.assertEqual(j2["pauses"], [[t0 + 20, t0 + 50]])  # 暂停 30 秒
+        self.assertEqual(j2["team_id"], "B")           # 原班组、工位、编号复工
+        self.assertEqual(j2["workstation"], "WS2")
+
+        # 恢复全部额定容量后解除故障
+        code, r = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q3")
+        self.assertEqual(code, 200)
+        self.tick(10)                                  # t0+60
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["resolved"])
+        self.assertEqual(r["confirmed_position"], {"D1": 0, "D2": 0})
+        code, _ = self.fault()
+        self.assertEqual(code, 404)                    # 故障已解除
+        code, fv = call(self.base, "GET", "/faults")
+        self.assertEqual([g["fault_id"] for g in fv["archive"]], ["F1"])
+
+        # 恢复正常受理：新换位可申请；旧登记请求重送只取回首次结果
+        code, _ = call(self.base, "POST", "/sessions",
+                       {"target": {"D1": 1, "D2": 0}})
+        self.assertEqual(code, 201)
+        call(self.base, "POST", "/sessions/current/terminate")
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertTrue(r["duplicate"])                # 首次结果（容量仍是 6/10）
+        self.assertEqual(r["capacities"], {"VAC1": 6, "VAC2": 10})
+        code, _ = self.fault()
+        self.assertEqual(code, 404)                    # 并没有重新登记故障
+
+        # 关单、抄表、关账：J2 暂停的 30 秒不计入权重
+        call(self.base, "POST", "/orders/J1/close")
+        call(self.base, "POST", "/orders/J2/close")
+        code, _ = call(self.base, "POST", "/billing/readings",
+                       {"time": t0 + 60, "value": 12})
+        self.assertEqual(code, 201)
+        code, bill = call(self.base, "POST", "/billing/close", {"end": t0 + 60})
+        self.assertEqual(code, 201)
+        # J1: 6 风量 × 60 秒 = 360；J2: 4 风量 × (10 + 10) 秒 = 80（暂停 30 秒除外）
+        self.assertEqual(bill["segments"][0]["weights"], {"A": 360, "B": 80})
+        self.assertEqual(bill["team_shares"], {"A": 98, "B": 22})
+        self.assertEqual(bill["total_amount"], 120)
+
+    # ---------- 登记校验 ----------
+
+    def test_fault_registration_validation(self):
+        # 未登记管网时
+        call(self.base, "POST", "/reset")
+        code, _ = self.register_fault("F0", {"VAC1": 1}, "Q0")
+        self.assertEqual(code, 409)
+        call(self.base, "POST", "/network", derate_network())
+
+        code, _ = self.register_fault("F1", {"VAC1": 6}, "Q1")        # 缺 VAC2
+        self.assertEqual(code, 400)
+        code, _ = self.register_fault(
+            "F1", {"VAC1": 6, "VAC2": 10, "VAC9": 1}, "Q1")           # 多出台
+        self.assertEqual(code, 400)
+        code, _ = self.register_fault("F1", {"VAC1": 11, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 400)                                   # 超额定
+        code, _ = self.register_fault("F1", {"VAC1": -1, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 400)                                   # 负值
+        code, _ = self.register_fault("F1", {"VAC1": "6", "VAC2": 10}, "Q1")
+        self.assertEqual(code, 400)                                   # 非整数
+        code, r = self.register_fault("F1", {"VAC1": 10, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 400)                                   # 无人降容
+        self.assertIn("低于额定", r["error"])
+        code, _ = call(self.base, "POST", "/faults",
+                       {"fault_id": "", "capacities": {"VAC1": 1, "VAC2": 1},
+                        "request_id": "Q1"})
+        self.assertEqual(code, 400)                                   # 故障号为空
+        code, _ = call(self.base, "POST", "/faults",
+                       {"fault_id": "F1",
+                        "capacities": {"VAC1": 1, "VAC2": 1}})
+        self.assertEqual(code, 400)                                   # 缺请求号
+
+        # 失败的尝试不占用请求号：修正后可用同一请求号登记成功
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        # 同一时间只处置一起故障
+        code, r = self.register_fault("F2", {"VAC1": 6, "VAC2": 10}, "Q2")
+        self.assertEqual(code, 409)
+        self.assertEqual(r["current_fault"], "F1")
+        # 故障号与当前处置不符
+        code, _ = self.update_caps("F2", {"VAC1": 6, "VAC2": 10}, "Q3")
+        self.assertEqual(code, 409)
+        code, _ = self.verify("F2", {"D1": 0, "D2": 0}, "Q3")
+        self.assertEqual(code, 409)
+        code, _ = self.resolve("F2", "Q3")
+        self.assertEqual(code, 409)
+
+        # 解除后故障号退役：每起故障须用独立故障号
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q4")
+        self.assertEqual(code, 200)
+        code, _ = self.resolve("F1", "Q5")
+        self.assertEqual(code, 200)
+        code, _ = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q6")
+        self.assertEqual(code, 409)
+        code, _ = self.register_fault("F2", {"VAC1": 6, "VAC2": 10}, "Q6")
+        self.assertEqual(code, 201)                                   # 新故障号可以
+        code, _ = self.update_caps("F2", {"VAC1": 10, "VAC2": 10}, "Q7")
+        code, _ = self.resolve("F2", "Q8")
+        self.assertEqual(code, 200)
+        code, fv = call(self.base, "GET", "/faults")
+        self.assertEqual([g["fault_id"] for g in fv["archive"]], ["F1", "F2"])
+        self.assertIsNone(fv["current"])
+
+    # ---------- 请求号幂等：同号同内容取回首次结果，异内容拒绝，旧请求不影响后来状态 ----------
+
+    def test_fault_request_idempotency(self):
+        code, first = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        code, _ = self.update_caps("F1", {"VAC1": 8, "VAC2": 10}, "Q2")
+        self.assertEqual(code, 200)
+
+        # 旧的登记请求重送：取回首次结果（容量 6/10），后来状态（8/10）不受影响
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertTrue(r["duplicate"])
+        self.assertEqual(r["capacities"], {"VAC1": 6, "VAC2": 10})
+        code, cur = self.fault()
+        self.assertEqual(cur["capacities"], {"VAC1": 8, "VAC2": 10})
+        # 同号异内容 → 拒绝
+        code, _ = self.register_fault("F1", {"VAC1": 5, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 409)
+        code, r = self.update_caps("F1", {"VAC1": 8, "VAC2": 10}, "Q2")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["duplicate"])
+        code, _ = self.update_caps("F1", {"VAC1": 9, "VAC2": 10}, "Q2")
+        self.assertEqual(code, 409)
+
+        # 无未决指令：无需报验；容量未恢复额定前不能解除
+        code, _ = self.verify("F1", {"D1": 0, "D2": 0}, "Q3")
+        self.assertEqual(code, 409)
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 409)
+        self.assertEqual(r["deficit"], {"VAC1": 2})
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q5")
+        self.assertEqual(code, 200)
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["resolved"])
+        # 解除请求重送取回首次结果；旧容量报告重送不影响已解除的状态
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["duplicate"])
+        code, r = self.update_caps("F1", {"VAC1": 8, "VAC2": 10}, "Q2")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["duplicate"])
+        code, _ = self.fault()
+        self.assertEqual(code, 404)
+        # 新请求号但无故障在处置
+        code, _ = self.resolve("F1", "Q6")
+        self.assertEqual(code, 404)
+
+    # ---------- 处置期间暂停受理，但原受理/到场回执可照常重取 ----------
+
+    def test_fault_blocks_operations_but_receipts_refetchable(self):
+        t0 = self.T0
+        call(self.base, "POST", "/billing/open",
+             {"initial_reading": 0, "price": 10})
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R1", "team_id": "A", "demand": 4,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 200})
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R0", "team_id": "B", "demand": 4,
+                        "workstations": ["WS2"], "start": t0, "end": t0 + 200})
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/reservations/R1/checkin",
+                       {"request_id": "C1", "workstation": "WS1",
+                        "order_id": "O1"})
+        self.assertEqual(code, 201)
+
+        code, _ = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        # 新预约 / 到场 / 临时开工 / 新换位 / 重置 / 重登管网 一律暂停
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R2", "team_id": "C", "demand": 1,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 100})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/reservations/R0/checkin",
+                       {"request_id": "C2", "workstation": "WS2",
+                        "order_id": "O2"})
+        self.assertEqual(code, 409)
+        code, _ = self.order("T1", "C", 1, "WS2")
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/sessions",
+                       {"target": {"D1": 1, "D2": 0}})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/reset")
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/network", derate_network())
+        self.assertEqual(code, 409)
+
+        # 原受理与到场回执照常重取（同号同内容）
+        code, r = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R1", "team_id": "A", "demand": 4,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 200})
+        self.assertEqual(code, 201)
+        self.assertTrue(r["duplicate"])
+        code, r = call(self.base, "POST", "/reservations/R1/checkin",
+                       {"request_id": "C1", "workstation": "WS1",
+                        "order_id": "O1"})
+        self.assertEqual(code, 201)
+        self.assertTrue(r["duplicate"])
+
+        # 关单、取消预约、抄表照常
+        code, _ = call(self.base, "POST", "/orders/O1/close")
+        self.assertEqual(code, 200)
+        code, _ = call(self.base, "POST", "/reservations/R0/cancel")
+        self.assertEqual(code, 200)
+        self.tick(10)
+        code, _ = call(self.base, "POST", "/billing/readings",
+                       {"time": t0 + 10, "value": 1})
+        self.assertEqual(code, 201)
+
+        # 解除后恢复正常受理
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q2")
+        code, _ = self.resolve("F1", "Q3")
+        self.assertEqual(code, 200)
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R2", "team_id": "C", "demand": 1,
+                        "workstations": ["WS1"], "start": t0 + 10,
+                        "end": t0 + 100})
+        self.assertEqual(code, 201)
+
+    # ---------- 没有未决指令时沿用原确认位置，无需报验 ----------
+
+    def test_fault_without_pending_instruction(self):
+        code, _ = self.order("J1", "A", 6, "WS1")
+        self.assertEqual(code, 201)
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertFalse(r["needs_verification"])
+        self.assertEqual(r["positions_pending"], [{"D1": 0, "D2": 0}])
+        self.assertEqual(r["confirmed_position"], {"D1": 0, "D2": 0})
+        self.assertIsNone(r["terminated_session"])
+        code, _ = self.verify("F1", {"D1": 0, "D2": 0}, "Q2")
+        self.assertEqual(code, 409)                    # 无需报验
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q3")
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        self.assertEqual(r["resumed_orders"], [])
+
+    # ---------- 旧未决指令的回报不得替代报验；已保存的回执仍可查 ----------
+
+    def test_old_instruction_report_does_not_substitute_verification(self):
+        code, _ = self.order("J1", "A", 6, "WS1")
+        self.assertEqual(code, 201)
+        code, sess = call(self.base, "POST", "/sessions",
+                          {"target": {"D1": 1, "D2": 1}})
+        self.assertEqual(code, 201)
+        self.assertEqual(len(sess["instructions"]), 2)
+        call(self.base, "POST", "/sessions/current/fetch")
+        code, r = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": "1:0", "result": "flipped"})
+        self.assertEqual(code, 200)                    # 第一条回报已保存
+        code, r = call(self.base, "POST", "/sessions/current/fetch")
+        instr2 = r["instruction"]                      # 第二条已领未回
+
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertEqual(r["positions_pending"],
+                         [{"D1": 1, "D2": 0}, {"D1": 1, "D2": 1}])
+
+        # 已保存的回执仍可查（重送取回原结果）
+        code, r = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": "1:0", "result": "flipped"})
+        self.assertEqual(code, 200)
+        self.assertTrue(r["duplicate"])
+        # 旧未决指令的回报被拒绝，且不能替代报验、不改变处置状态
+        code, _ = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": instr2["id"], "result": "flipped"})
+        self.assertEqual(code, 409)
+        code, _ = call(self.base, "POST", "/sessions/current/reports",
+                       {"instruction_id": instr2["id"], "result": "not_flipped"})
+        self.assertEqual(code, 409)
+        code, f = self.fault()
+        self.assertTrue(f["needs_verification"])
+        code, s = call(self.base, "GET", "/sessions/current")
+        self.assertEqual(s["status"], "terminated")
+        self.assertEqual(s["terminated_by"], "fault")
+        self.assertEqual(len(s["history"]), 1)         # 只有第一条的回执
+
+        # 报验确认「已拨」一侧，解除后确认位置随之更新
+        code, r = self.verify("F1", {"D1": 1, "D2": 1}, "Q2")
+        self.assertEqual(code, 200)
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q3")
+        code, _ = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual(st["confirmed_positions"], {"D1": 1, "D2": 1})
+
+    # ---------- 容量变更每次都重选：可降级暂停、升级复工，报验前也行 ----------
+
+    def test_capacity_updates_reselect_each_time(self):
+        t0 = self.T0
+        self.order("J1", "A", 6, "WS1")
+        self.tick(10)
+        self.order("J2", "B", 6, "WS2")
+        self.tick(10)                                  # t0+20，无换位、单位置
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 4}, "Q1")
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["J1"])
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J2"])
+        # 扩容 → J2 复工
+        code, r = self.update_caps("F1", {"VAC1": 6, "VAC2": 6}, "Q2")
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["J1", "J2"])
+        # 再降容 → J1 也不合格被跳过，J2 仍留用（跳过不合格者继续考察）
+        code, r = self.update_caps("F1", {"VAC1": 3, "VAC2": 8}, "Q3")
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["J2"])
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J1"])
+        # 两台都不足 → 全部暂停
+        code, r = self.update_caps("F1", {"VAC1": 3, "VAC2": 2}, "Q4")
+        self.assertEqual(r["continuing_orders"], [])
+        self.assertEqual(sorted(o["order_id"] for o in r["suspended_orders"]),
+                         ["J1", "J2"])
+        # 恢复额定 → 全部复工并可解除
+        code, r = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q5")
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["J1", "J2"])
+        code, r = self.resolve("F1", "Q6")
+        self.assertEqual(code, 200)
+        self.assertEqual(r["resumed_orders"], [])      # 此前已全部复工
+
+    def test_capacity_update_before_verify_can_resume(self):
+        t0 = self.T0
+        self.order("J1", "A", 6, "WS1")
+        self.tick(10)
+        self.order("J2", "B", 4, "WS2")
+        call(self.base, "POST", "/sessions", {"target": {"D1": 1, "D2": 0}})
+        call(self.base, "POST", "/sessions/current/fetch")
+        self.tick(10)                                  # t0+20
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J2"])
+        # 报验前先把容量报满：两种可能位置下 J1+J2 都可供风 → J2 复工
+        self.tick(10)
+        code, r = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q2")
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["J1", "J2"])
+        j2 = [o for o in r["continuing_orders"] if o["order_id"] == "J2"][0]
+        self.assertEqual(j2["pauses"], [[t0 + 20, t0 + 30]])
+        # 报验确认「已拨」一侧；解除后确认位置更新为 D1=1
+        code, _ = self.verify("F1", {"D1": 1, "D2": 0}, "Q3")
+        self.assertEqual(code, 200)
+        code, _ = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual(st["confirmed_positions"], {"D1": 1, "D2": 0})
+
+    # ---------- 预约工单优先；暂停占用工单号与预约名额；手动关单不得再恢复 ----------
+
+    def test_reservation_priority_and_manual_close_is_final(self):
+        call(self.base, "POST", "/network", twin_network())   # 共用一台 10 风量
+        t0 = self.T0
+        code, _ = self.order("T1", "B", 2, "WS1")      # 临时工单最先开工
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R1", "team_id": "A", "demand": 4,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 300})
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R2", "team_id": "C", "demand": 4,
+                        "workstations": ["WS2"], "start": t0, "end": t0 + 300})
+        self.assertEqual(code, 201)
+        self.tick(10)
+        code, _ = call(self.base, "POST", "/reservations/R1/checkin",
+                       {"request_id": "C1", "workstation": "WS1",
+                        "order_id": "O1"})
+        self.assertEqual(code, 201)
+        self.tick(10)
+        code, _ = call(self.base, "POST", "/reservations/R2/checkin",
+                       {"request_id": "C2", "workstation": "WS2",
+                        "order_id": "O2"})
+        self.assertEqual(code, 201)
+
+        # 降容到 4：预约工单优先（哪怕临时工单开工更早），O1 留用，O2、T1 暂停
+        self.tick(10)                                  # t0+30
+        code, r = self.register_fault("F1", {"VAC": 4}, "Q1")
+        self.assertEqual(code, 201)
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["O1"])
+        self.assertEqual(sorted(o["order_id"] for o in r["suspended_orders"]),
+                         ["O2", "T1"])
+        # 暂停仍占用工单号与预约的在用名额
+        code, rv = call(self.base, "GET", "/reservations/R2")
+        self.assertEqual(rv["active_order"]["order_id"], "O2")
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual(sorted(o["order_id"] for o in st["orders"]),
+                         ["O1", "O2", "T1"])
+
+        # 手动关停暂停中的 O2：释放的名额让 T1 仍不够（4+2>4），O2 不得再恢复
+        code, _ = call(self.base, "POST", "/orders/O2/close")
+        self.assertEqual(code, 200)
+        code, r = self.fault()
+        self.assertEqual(sorted(o["order_id"] for o in r["suspended_orders"]),
+                         ["T1"])
+        # 扩容到 6 → T1 复工；再降回 4 → T1 再次暂停；手动关停 T1
+        code, _ = self.update_caps("F1", {"VAC": 6}, "Q2")
+        code, r = self.fault()
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["O1", "T1"])
+        code, _ = self.update_caps("F1", {"VAC": 4}, "Q3")
+        code, _ = call(self.base, "POST", "/orders/T1/close")
+        self.assertEqual(code, 200)
+        # 恢复额定容量：被手动关停的 O2、T1 都不会回来
+        code, r = self.update_caps("F1", {"VAC": 10}, "Q4")
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["O1"])
+        code, r = self.resolve("F1", "Q5")
+        self.assertEqual(code, 200)
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual([o["order_id"] for o in st["orders"]], ["O1"])
+
+    # ---------- 预约到期触发重选；停机期间不追补复工时间；过期工单不能复工 ----------
+
+    def test_reservation_expiry_reselects_no_revival_after_downtime(self):
+        call(self.base, "POST", "/network", twin_network())
+        t0 = self.T0
+        code, _ = call(self.base, "POST", "/reservations",
+                       {"reservation_id": "R1", "team_id": "A", "demand": 4,
+                        "workstations": ["WS1"], "start": t0, "end": t0 + 30})
+        self.assertEqual(code, 201)
+        code, _ = call(self.base, "POST", "/reservations/R1/checkin",
+                       {"request_id": "C1", "workstation": "WS1",
+                        "order_id": "O1"})
+        self.assertEqual(code, 201)
+        self.tick(5)
+        code, _ = self.order("T1", "B", 4, "WS2")
+        self.assertEqual(code, 201)
+        self.tick(5)                                   # t0+10
+        code, r = self.register_fault("F1", {"VAC": 4}, "Q1")
+        self.assertEqual([o["order_id"] for o in r["continuing_orders"]], ["O1"])
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["T1"])
+
+        # 服务停机，期间预约到期（t0+30）；t0+50 重启后才办理：
+        # O1 按预约期末（t0+30）关单，T1 按实际办理秒（t0+50）复工，不追补
+        self.server.stop()
+        self.now[0] = t0 + 50
+        self.restart()
+        code, st = call(self.base, "GET", "/state")
+        self.assertEqual(code, 200)
+        self.assertEqual([o["order_id"] for o in st["orders"]], ["T1"])
+        t1 = st["orders"][0]
+        self.assertIsNone(t1["suspended_at"])
+        self.assertEqual(t1["pauses"], [[t0 + 10, t0 + 50]])
+        code, rv = call(self.base, "GET", "/reservations/R1")
+        self.assertEqual(rv["status"], "completed")
+        self.assertIsNone(rv["active_order"])
+        # 过期的预约工单不能复工；迟到的关停取回按期末记账的同一笔
+        code, r = call(self.base, "POST", "/orders/O1/close")
+        self.assertEqual(code, 200)
+        self.assertTrue(r["duplicate"])
+        self.assertEqual(r["released"]["closed_at"], t0 + 30)
+
+        code, _ = self.update_caps("F1", {"VAC": 10}, "Q2")
+        code, _ = self.resolve("F1", "Q3")
+        self.assertEqual(code, 200)
+
+    # ---------- 重启后继续同一次处置 ----------
+
+    def test_restart_continues_same_fault_handling(self):
+        t0 = self.T0
+        self.order("J1", "A", 6, "WS1")
+        self.tick(10)
+        self.order("J2", "B", 4, "WS2")
+        call(self.base, "POST", "/sessions", {"target": {"D1": 1, "D2": 0}})
+        call(self.base, "POST", "/sessions/current/fetch")
+        self.tick(10)                                  # t0+20
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q1")
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J2"])
+
+        self.restart()                                 # 重启：同一次处置继续
+        code, f = self.fault()
+        self.assertEqual(code, 200)
+        self.assertEqual(f["fault_id"], "F1")
+        self.assertTrue(f["needs_verification"])
+        self.assertEqual(f["positions_pending"],
+                         [{"D1": 0, "D2": 0}, {"D1": 1, "D2": 0}])
+        self.assertEqual([o["order_id"] for o in f["suspended_orders"]], ["J2"])
+        self.assertEqual(f["suspended_orders"][0]["suspended_at"], t0 + 20)
+        code, _ = call(self.base, "POST", "/sessions/current/fetch")
+        self.assertEqual(code, 409)                    # 原计划指令仍禁止领取
+
+        self.tick(30)                                  # t0+50
+        code, r = self.verify("F1", {"D1": 0, "D2": 0}, "Q2")
+        self.assertEqual(code, 200)
+        j2 = [o for o in r["continuing_orders"] if o["order_id"] == "J2"][0]
+        self.assertEqual(j2["pauses"], [[t0 + 20, t0 + 50]])
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q3")
+        code, r = self.resolve("F1", "Q4")
+        self.assertEqual(code, 200)
+        code, fv = call(self.base, "GET", "/faults")
+        self.assertEqual([g["fault_id"] for g in fv["archive"]], ["F1"])
+
+    # ---------- 并发：故障处置与工单、关账交错时对应完整先后顺序 ----------
+
+    def test_concurrent_fault_operations_serialized(self):
+        self.order("J1", "A", 4, "WS1")
+        code, _ = self.register_fault("F1", {"VAC1": 6, "VAC2": 10}, "Q0")
+        self.assertEqual(code, 201)
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q00")
+        self.assertEqual(code, 200)
+        barrier = threading.Barrier(3)
+        results, lock = [], threading.Lock()
+
+        def do_resolve(req):
+            barrier.wait()
+            code, r = self.resolve("F1", req)
+            with lock:
+                results.append((req, code, bool(r.get("duplicate"))))
+
+        threads = [threading.Thread(target=do_resolve, args=(req,))
+                   for req in ("R1", "R2", "R2")]      # R2 重送一次
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        codes = sorted(c for _, c, _ in results)
+        # 三个解除请求抢同一故障：恰好一个真正解除，其余要么 404 要么幂等重放
+        self.assertIn(codes, ([200, 404, 404], [200, 200, 404]))
+        code, fv = call(self.base, "GET", "/faults")
+        self.assertEqual(len(fv["archive"]), 1)        # 只解除过一次
+        self.assertIsNone(fv["current"])
+
+    # ---------- 故障期间抄表关账：暂停时段不计入权重 ----------
+
+    def test_billing_weights_exclude_paused_time(self):
+        t0 = self.T0
+        call(self.base, "POST", "/billing/open",
+             {"initial_reading": 0, "price": 10})
+        self.order("J1", "A", 6, "WS1")
+        self.tick(10)
+        self.order("J2", "B", 6, "WS2")
+        self.tick(10)                                  # t0+20
+        code, r = self.register_fault("F1", {"VAC1": 6, "VAC2": 4}, "Q1")
+        self.assertEqual([o["order_id"] for o in r["suspended_orders"]], ["J2"])
+
+        # 故障期间抄表、关第一期：J2 只计 [t0+10, t0+20) 的 10 秒
+        self.tick(20)                                  # t0+40
+        call(self.base, "POST", "/billing/readings", {"time": t0 + 40, "value": 6})
+        code, bill = call(self.base, "POST", "/billing/close", {"end": t0 + 40})
+        self.assertEqual(code, 201)
+        self.assertEqual(bill["segments"][0]["weights"], {"A": 240, "B": 60})
+        self.assertEqual(bill["team_shares"], {"A": 48, "B": 12})
+
+        # 扩容复工、恢复额定、解除；第二期只计 J2 复工后的 10 秒
+        self.tick(10)                                  # t0+50
+        code, _ = self.update_caps("F1", {"VAC1": 10, "VAC2": 10}, "Q2")
+        code, r = self.fault()
+        self.assertEqual(sorted(o["order_id"] for o in r["continuing_orders"]),
+                         ["J1", "J2"])
+        code, _ = self.resolve("F1", "Q3")
+        self.assertEqual(code, 200)
+        self.tick(10)                                  # t0+60
+        call(self.base, "POST", "/orders/J1/close")
+        call(self.base, "POST", "/orders/J2/close")
+        call(self.base, "POST", "/billing/readings", {"time": t0 + 60, "value": 8})
+        code, bill2 = call(self.base, "POST", "/billing/close", {"end": t0 + 60})
+        self.assertEqual(code, 201)
+        self.assertEqual(bill2["segments"][0]["weights"], {"A": 120, "B": 60})
+        self.assertEqual(bill2["team_shares"], {"A": 13, "B": 7})
+        # 原账单及其计费依据一直可查
+        code, view = call(self.base, "GET", "/billing/periods/1")
+        self.assertEqual(view["bill"]["segments"][0]["weights"],
+                         {"A": 240, "B": 60})
 
 
 if __name__ == "__main__":

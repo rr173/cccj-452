@@ -94,3 +94,26 @@ def split_network():
             {"id": "s2", "from": "W2", "to": "C2", "capacity": 10},
         ],
     }
+
+
+def derate_network():
+    """D1=0 时 WS2 走 VAC2；D1=1 时 WS2 也汇入 VAC1。WS1 始终走 VAC1。
+
+    两台集尘机各 10 风量。用于演示故障降容处置：换位指令未决时两种位置
+    （D1=0 / D1=1）都要能供风才留用；报验确认 D1=0 后 WS2 回到 VAC2，
+    被暂停的工单即可复工。D2 不接任何管段，只用于演示
+    「报验只能确认未决指令已拨/未拨两种位置之一」。
+    """
+    return {
+        "dampers": {"D1": {"position": 0}, "D2": {"position": 0}},
+        "workstations": {"WS1": "W1", "WS2": "W2"},
+        "collectors": {"VAC1": {"node": "C1", "capacity": 10},
+                       "VAC2": {"node": "C2", "capacity": 10}},
+        "segments": [
+            {"id": "s1", "from": "W1", "to": "C1", "capacity": 10},
+            {"id": "s2", "from": "W2", "to": "C2", "capacity": 10,
+             "gate": {"damper": "D1", "position": 0}},
+            {"id": "s3", "from": "W2", "to": "C1", "capacity": 10,
+             "gate": {"damper": "D1", "position": 1}},
+        ],
+    }
